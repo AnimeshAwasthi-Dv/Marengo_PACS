@@ -1,0 +1,500 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "DecXpert PACS - Renewist study termination",
+    "version": "1.0.0",
+    "description": "Terminate the exact active reporting attempt with a reason. Retries are idempotent for the same X-Renewist-Request-Id and normalized request body. Signed/finalized reports are protected."
+  },
+  "servers": [
+    {
+      "url": "https://YOUR-PORTAL-DOMAIN"
+    }
+  ],
+  "paths": {
+    "/api/v1/integrations/renewist/studies/terminate-processing": {
+      "post": {
+        "operationId": "terminateRenewistReportingStudy",
+        "summary": "Force-terminate a study under reporting",
+        "security": [
+          {
+            "RenewistInboundKey": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Renewist-Request-Id",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 128
+            },
+            "description": "Optional explicit operation ID. If omitted, the server derives a stable ID from normalized job IDs and reason, so identical retries remain idempotent."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "dectrocel_job_id",
+                  "reason"
+                ],
+                "properties": {
+                  "dectrocel_job_id": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 200,
+                    "description": "Original job_id supplied by DecXpert when this reporting attempt was sent to Renewist."
+                  },
+                  "renewist_job_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Optional cross-check against the mapped Renewist job ID."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Required reason. Leading/trailing whitespace is removed; whitespace-only values are rejected."
+                  }
+                }
+              },
+              "example": {
+                "dectrocel_job_id": "dectrocel-job-123",
+                "renewist_job_id": "renewist-job-456",
+                "reason": "Study images are incomplete; repeat acquisition is required."
+              }
+            },
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "dectrocel_job_id",
+                  "reason"
+                ],
+                "properties": {
+                  "dectrocel_job_id": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 200,
+                    "description": "Original job_id supplied by DecXpert when this reporting attempt was sent to Renewist."
+                  },
+                  "renewist_job_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Optional cross-check against the mapped Renewist job ID."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Required reason. Leading/trailing whitespace is removed; whitespace-only values are rejected."
+                  }
+                }
+              },
+              "example": {
+                "dectrocel_job_id": "dectrocel-job-123",
+                "renewist_job_id": "renewist-job-456",
+                "reason": "Study images are incomplete; repeat acquisition is required."
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Terminated, or original accepted response replayed with duplicate=true.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "duplicate",
+                    "request_id",
+                    "dectrocel_job_id",
+                    "renewist_job_id",
+                    "processing_job_id",
+                    "study_id",
+                    "status",
+                    "workflow_status",
+                    "reason",
+                    "terminated_at"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean"
+                    },
+                    "duplicate": {
+                      "type": "boolean"
+                    },
+                    "request_id": {
+                      "type": "string"
+                    },
+                    "dectrocel_job_id": {
+                      "type": "string"
+                    },
+                    "renewist_job_id": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "processing_job_id": {
+                      "type": "string"
+                    },
+                    "study_id": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "CANCELLED"
+                      ]
+                    },
+                    "workflow_status": {
+                      "type": "string",
+                      "enum": [
+                        "Available"
+                      ]
+                    },
+                    "reason": {
+                      "type": "string"
+                    },
+                    "terminated_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    }
+                  }
+                },
+                "example": {
+                  "accepted": true,
+                  "duplicate": false,
+                  "request_id": "renewist-terminate-20261119-001",
+                  "dectrocel_job_id": "dectrocel-job-123",
+                  "renewist_job_id": "renewist-job-456",
+                  "processing_job_id": "dectrocel-job-123",
+                  "study_id": "portal-study-789",
+                  "status": "CANCELLED",
+                  "workflow_status": "Available",
+                  "reason": "Study images are incomplete; repeat acquisition is required.",
+                  "terminated_at": "2026-11-19T10:30:00.000Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "INVALID_TERMINATION_REQUEST: missing/invalid job ID or reason, unexpected fields, or malformed optional request-ID header.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "error"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        false
+                      ]
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "INVALID_RENEWIST_API_KEY: missing or invalid dedicated inbound key.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "error"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        false
+                      ]
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "PROVIDER_AUTHENTICATION_FAILED: source IP is not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "error"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        false
+                      ]
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "STUDY_NOT_FOUND: no exact job mapping owned by Renewist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "error"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        false
+                      ]
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "REQUEST_ID_CONFLICT, JOB_ID_MISMATCH, STUDY_NOT_UNDER_REPORTING, STUDY_ALREADY_REPORTED, or STUDY_CHANGED.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "error"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        false
+                      ]
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "UNSUPPORTED_CONTENT_TYPE: send multipart/form-data text fields or application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "error"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        false
+                      ]
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "PROVIDER_NOT_CONFIGURED or CALLBACK_IN_PROGRESS. Retry busy callbacks with the original request ID.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds before retrying a busy callback (5).",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "accepted",
+                    "error"
+                  ],
+                  "properties": {
+                    "accepted": {
+                      "type": "boolean",
+                      "enum": [
+                        false
+                      ]
+                    },
+                    "error": {
+                      "type": "object",
+                      "required": [
+                        "code",
+                        "message",
+                        "retryable"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        },
+                        "retryable": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "RenewistInboundKey": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "X-API-KEY",
+        "description": "Dedicated inbound RENEWIST_API_KEY supplied securely by the DecXpert operator. Outbound API keys and query/body credentials are not accepted."
+      }
+    }
+  }
+}

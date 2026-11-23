@@ -23,6 +23,10 @@ import { renewistCallbackIdentity } from './renewistCallbackIdentity'
 import { LeaseBusyError, withLease } from './workLease'
 import { jobId as messageId, sendMessage } from './queue'
 
+import { authenticateRenewistTermination, createRenewistTerminationHandler, RenewistTerminationError } from './renewistTermination'
+import { abortProcessing } from './processingControl'
+import { invalidateDashboardCaches } from './redisCache'
+
 const uploadsPath = path.resolve(process.cwd(), 'uploads')
 const renewistReportPath = path.join(uploadsPath, 'renewist-reports')
 const renewistAdapter = new RenewistAdapter()
@@ -187,6 +191,23 @@ renewistIntegrationRouter.post('/reports/json', async (req, res) => {
   if (!parsed.success) return sendError(res, 400, 'REPORT_STATUS_INVALID', parsed.error.message, false)
   return handleReportSubmission(req, res, { ...parsed.data, reportFilePath: body.reportFilePath, reportChecksum: body.reportChecksum, fileName: body.fileName, signedFiles: body.signedFiles as SignedReportFiles | undefined })
 })
+
+renewistIntegrationRouter.post('/studies/terminate-processing', createRenewistTerminationHandler({
+  db: prisma,
+  authenticate: authenticateRenewistTermination,
+  withJobLease: async (key, task) => {
+    try { return await withLease(key, { ttlMs: 15 * 60_000, waitMs: 0 }, task) }
+    catch (error) {
+      if (error instanceof LeaseBusyError) throw new RenewistTerminationError(503, 'CALLBACK_IN_PROGRESS', 'A report callback for this job is in progress; retry with the same request ID', true)
+      throw error
+    }
+  },
+  cancelProcessing: async jobId => {
+    abortProcessing(jobId)
+    await sendMessage('processing-cancel', messageId('processing-cancel', jobId, Date.now()), { processingJobId: jobId })
+  },
+  invalidateCaches: invalidateDashboardCaches,
+}))
 
 renewistIntegrationRouter.post('/status', async (req, res) => {
   const body = z.object({

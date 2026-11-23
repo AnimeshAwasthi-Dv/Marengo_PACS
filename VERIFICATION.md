@@ -36,3 +36,11 @@ Built `MarengoAsiaBridge-Production-3.0.11-win-x64-Setup.exe` using the bridge's
 The installer was built, not installed or published. Per-image upload remains controlled by the bridge setting "Upload images individually while the study is arriving"; the build does not change an installed bridge's saved settings.
 
 Passing checks cannot establish that the entire project has no bugs. The bridge fixture failures, lint findings and live infrastructure checks remain outstanding.
+
+
+## History-save automatic reporting ? 23 November 2026
+
+- Save details in the indication/history dialog requests the new countdown only when text or a supporting file is supplied. Receiving studies wait for complete receipt; received studies wait 20 minutes after saving. Saving more supporting files resets the full countdown. Dispatch checks the stored deadline so older queue messages cannot send early.
+- Each client has an enabled-by-default history-save auto-send switch, separate from the existing modality settings. Disabling it cancels pending history-save countdowns. Terminated studies remain blocked from automatic submission.
+- Added migration `20261123090000_history_save_auto_reporting` for the client switch and study history-save timestamp. Prisma Client was regenerated locally. The migration has not been applied to a database.
+- Validation: full application/server type check passed; 22 automatic-reporting and submission-reliability tests passed. No live studies were submitted.

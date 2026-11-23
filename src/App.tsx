@@ -1419,6 +1419,16 @@ function ClientsView({
     finally { setCreatingCenterLogin(false); }
   }
 
+  async function setHistoryAutoReporting(client: Client, enabled: boolean) {
+    setSavingAutoReporting(true);
+    try {
+      await api(`/api/admin/clients/${client.id}/auto-reporting`, token, { method: "PATCH", body: JSON.stringify({ autoSendAfterHistorySave: enabled }) });
+      await reload();
+      notice(`Auto-send after saving history ${enabled ? "enabled" : "disabled"} for ${client.name}.`);
+    } catch (error) { notice(error instanceof Error ? error.message : "Unable to save automatic reporting settings."); }
+    finally { setSavingAutoReporting(false); }
+  }
+
   async function setAutoReporting(client: Client, modality: string, enabled: boolean) {
     setSavingAutoReporting(true);
     try {
@@ -1788,7 +1798,12 @@ function ClientsView({
               </div>
               {selectedClient.kind !== "GROUP" && <section className="mt-5 rounded-lg border border-slate-200 p-4" aria-label="Automatic reporting settings">
                 <h3 className="font-semibold">Automatically send for reporting</h3>
-                <p className="mt-1 text-sm text-slate-500">Choose modalities for this center. Routine X-rays send immediately; other new studies wait five minutes after the upload is ready, allowing staff to save indication and history. Reporting TAT starts when sent.</p>
+                <div className="mt-4 flex items-center justify-between gap-3 rounded-md border border-slate-200 p-3 text-sm font-semibold">
+                  <span>Auto-send after saving indication / history</span>
+                  <button type="button" role="switch" aria-checked={selectedClient.autoSendAfterHistorySave !== false} aria-label="Auto-send after saving indication or history" disabled={savingAutoReporting} onClick={() => void setHistoryAutoReporting(selectedClient, selectedClient.autoSendAfterHistorySave === false)} className={`relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-50 ${selectedClient.autoSendAfterHistorySave !== false ? "bg-sky-600" : "bg-slate-300"}`}><span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${selectedClient.autoSendAfterHistorySave !== false ? "left-5" : "left-0.5"}`} /></button>
+                </div>
+                <p className="mt-2 text-xs text-slate-500">Saving indication / history starts a fresh 20-minute countdown once the complete study is received. This setting applies to every modality. Disabling it cancels automatic sends for studies with saved history; manual sending remains available.</p>
+                <p className="mt-1 text-sm text-slate-500">Choose modalities for this center. Before history is saved, routine X-rays wait three minutes; other new studies wait five minutes after the upload is ready, allowing staff to save indication and history. Reporting TAT starts when sent.</p>
                 <div className="mt-4 grid gap-3 sm:grid-cols-2">
                   {modalityCodes.map(code => {
                     const enabled = (selectedClient.autoReportingModalities ?? ["XR"]).includes(code);
@@ -1798,7 +1813,7 @@ function ClientsView({
                     </div>;
                   })}
                 </div>
-                <p className="mt-3 text-xs text-slate-500">Turning a modality off cancels pending auto-sends. Turning it on applies to new uploads; existing manual studies remain available to send manually.</p>
+                <p className="mt-3 text-xs text-slate-500">Modality switches apply before indication / history is saved. The history setting above controls studies after saving. Turning a modality on applies to new uploads.</p>
               </section>}
               <form className="mt-5 grid gap-3 rounded-lg border border-slate-200 p-4 sm:grid-cols-[1fr_auto]" onSubmit={event => void saveCenterLocation(selectedClient, event)}>
                 <TextInput label="City / location sent to Renewist" value={centerLocation} onChange={setCenterLocation} maxLength={120} />
@@ -5588,10 +5603,6 @@ function ClientStudySyncView({
     files: File[],
     priority: "REGULAR" | "URGENT",
   ) {
-    if (files.length > 5) {
-      notice("Upload a maximum of 5 supporting files.");
-      return;
-    }
     setSendingId(study.id);
     try {
       const form = new FormData();
@@ -5631,10 +5642,6 @@ function ClientStudySyncView({
   async function saveAdditionalInfo(event: FormEvent) {
     event.preventDefault();
     if (!selectedStudy) return;
-    if ((selectedStudy.attachments?.length ?? 0) + supportingFiles.length + selectedPatientFileIds.length + selectedPreviousReportIds.length > 5) {
-      notice("Upload up to 5 supporting files per study.");
-      return;
-    }
     setSendingId(selectedStudy.id);
     try {
       if (patientProfileId)
@@ -5986,14 +5993,14 @@ function ClientStudySyncView({
                 multiple
                 onChange={(event) =>
                   setSupportingFiles(
-                    Array.from(event.target.files ?? []).slice(0, 5),
+                    Array.from(event.target.files ?? []),
                   )
                 }
                 type="file"
               />
             </label>
             <p className="mt-2 text-xs font-semibold text-slate-500">
-              Upload up to 5 files.{" "}
+              Add supporting files.{" "}
               {selectedStudy.attachments?.length
                 ? `${selectedStudy.attachments.length} saved. `
                 : ""}
@@ -10251,12 +10258,11 @@ function WorkspaceActionDialog({ action, token, onClose, onSaved }: { action: Wo
         const url = result.url || `${window.location.origin}/shared/${encodeURIComponent(result.token)}`;
         setShare({ url, qr: result.qr, expiresAt: result.expiresAt });
       } else if (action.kind === "attach") {
-        if (files.length > 5) throw new Error("Select up to five supporting files.");
         const body = new FormData();
         files.forEach((file) => body.append("attachments", file));
         body.append("clinical_indication", clinicalHistory);
         if (!clinicalHistory.trim()) body.append("no_clinical_indication", "true");
-        const response = await fetch(`/api/client/study-sync/available-studies/${action.study.id}/additional-info`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body });
+        const response = await fetch(`/api/client/study-sync/available-studies/${action.study.id}/additional-info?startHistoryAutoSend=1`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, body });
         if (!response.ok) { const result = await response.json().catch(() => ({})); throw new Error(result.message || "Attachment upload failed."); }
         setFiles([]); setSuccess("Indication, history and supporting files saved."); await onSaved();
       } else {
@@ -10290,7 +10296,7 @@ function WorkspaceActionDialog({ action, token, onClose, onSaved }: { action: Wo
       {action.kind === "share" && <><label className="pw-check"><input type="checkbox" checked={includeViewer} disabled={busy} onChange={(e) => { setIncludeViewer(e.target.checked); setShare(null); setSuccess(""); }}/>Include DICOM viewer</label><p className="pw-help">Anyone with this link can access the {includeViewer ? "report and images" : "report"} until it expires or is revoked.</p>
         {share && <div className="pw-share-result"><img src={share.qr} alt="QR code for shared report" width={240} height={240}/><label className="pw-field">Shareable link<input aria-label="Shareable link" readOnly value={share.url} onFocus={(e) => e.target.select()}/></label><div className="pw-inline-actions"><button type="button" onClick={() => { void navigator.clipboard.writeText(share.url).then(() => setSuccess("Link copied."), () => setError("Clipboard unavailable. Select and copy the link.")); }}>Copy link</button><a href={share.qr} download="marengo-report-qr.png">Download QR</a></div><p className="pw-help">Expires {istTimestamp(share.expiresAt).full}</p></div>}
         <button type="button" className="pw-revoke" disabled={busy} onClick={() => void revoke()}>Revoke existing links</button></>}
-      {action.kind === "attach" && <><label className="pw-field">Clinical indication / history<textarea rows={5} value={clinicalHistory} disabled={busy} onChange={event => setClinicalHistory(event.target.value)} placeholder="Add clinical indication and relevant patient history" /></label><p className="pw-help">Save before auto-send to include this information in the reporting request.</p><label className="pw-upload-zone"><UploadCloud size={28}/><strong>Supporting files</strong><span>Up to 5 files, 512 MB per file</span><input aria-label="Supporting files" type="file" multiple disabled={busy} onChange={(e) => { const selected = Array.from(e.target.files ?? []); if (selected.length > 5 || selected.some((file) => file.size > 512 * 1024 * 1024)) { setError("Choose up to 5 files, each no larger than 512 MB."); setFiles([]); } else { setError(""); setFiles(selected); } }}/></label><ul className="pw-file-list">{files.map((file, index) => <li key={`${file.name}-${index}`}><FileText size={15}/><span>{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} disabled={busy} onClick={() => setFiles(files.filter((_, i) => i !== index))}><X size={14}/></button></li>)}</ul></>}
+      {action.kind === "attach" && <><label className="pw-field">Clinical indication / history<textarea rows={5} value={clinicalHistory} disabled={busy} onChange={event => setClinicalHistory(event.target.value)} placeholder="Add clinical indication and relevant patient history" /></label><p className="pw-help">Save details with indication, history or supporting files starts a fresh 20-minute countdown once the complete study is received, if enabled for this client. Saving more files resets the countdown.</p><label className="pw-upload-zone"><UploadCloud size={28}/><strong>Supporting files</strong><span>Add supporting documents</span><input aria-label="Supporting files" type="file" multiple disabled={busy} onChange={(e) => { const selected = Array.from(e.target.files ?? []); setError(""); setFiles(selected); }}/></label><ul className="pw-file-list">{files.map((file, index) => <li key={`${file.name}-${index}`}><FileText size={15}/><span>{file.name}</span><button type="button" aria-label={`Remove ${file.name}`} disabled={busy} onClick={() => setFiles(files.filter((_, i) => i !== index))}><X size={14}/></button></li>)}</ul></>}
       {action.kind === "call" && <><label className="pw-field">Duration<select value={duration} disabled={busy} onChange={(e) => setDuration(Number(e.target.value))}>{[5, 10, 15, 20, 30, 60].map((value) => <option key={value} value={value}>{value} minutes</option>)}</select></label>
         <label className="pw-field">Preferred time window (IST)<select aria-label="Preferred time window (IST)" required value={slotId} disabled={busy || loadingSlots} onChange={(e) => setSlotId(e.target.value)}><option value="">{loadingSlots ? "Loading appointments..." : "Select preferred time"}</option>{options?.slots.map((slot) => <option key={slot.id} value={slot.id}>{istTimestamp(slot.slotStart).full} - {slot.radiologist?.fullName || "Radiologist"}</option>)}</select></label>
         {!loadingSlots && options && !options.slots.length && <p className="pw-help">No appointments available for this duration.</p>}

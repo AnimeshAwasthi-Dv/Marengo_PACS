@@ -25,3 +25,17 @@ export function autoReportingCountdown(dueAt: string, now: number) {
   const seconds = Math.max(0, Math.ceil((Date.parse(dueAt) - now) / 1000));
   return seconds > 0 ? `Auto-send in ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : 'Auto-send pending';
 }
+
+export const HISTORY_AUTO_REPORTING_DELAY_MS = 20 * 60 * 1000;
+
+export function studyAutoReportingEnabled(client: { autoReportingModalities: string[]; autoSendAfterHistorySave?: boolean }, study: { modalities: string[]; studyDescription?: string | null; historySavedAt?: Date | null }) {
+  return study.historySavedAt ? client.autoSendAfterHistorySave !== false : autoReportingEnabled(client.autoReportingModalities, study);
+}
+
+export function historyAutoSubmitAt(savedAt: Date, readyAt: Date | null, now: Date) {
+  return new Date(Math.max(savedAt.getTime(), readyAt?.getTime() ?? now.getTime()) + HISTORY_AUTO_REPORTING_DELAY_MS);
+}
+
+export function shouldStartHistoryAutoSend(saveDetails: boolean, indication: string, attachmentCount: number, noIndication: boolean) {
+  return saveDetails && ((!noIndication && indication.trim().length > 0) || attachmentCount > 0);
+}

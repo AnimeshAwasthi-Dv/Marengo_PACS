@@ -74,3 +74,49 @@ test('study responses expose the deadline only before submission; reporting TAT 
   assert.equal(worklistTatStart('REPORTING', submittedAt), submittedAt)
   assert.equal(formatBridgeStudyForClient({ ...study, processingJobId: 'job' }).autoSubmitAt, null)
 })
+
+
+test('history auto-send starts twenty minutes after the later of save and complete receipt', async () => {
+  const { historyAutoSubmitAt } = await import('../src/autoReporting');
+  const saved = new Date('2026-11-23T10:00:00Z');
+  const ready = new Date('2026-11-23T10:10:00Z');
+  assert.equal(historyAutoSubmitAt(saved, ready, ready).toISOString(), '2026-11-23T10:30:00.000Z');
+  assert.equal(historyAutoSubmitAt(ready, saved, ready).toISOString(), '2026-11-23T10:30:00.000Z');
+  assert.equal(historyAutoSubmitAt(saved, null, ready).toISOString(), '2026-11-23T10:30:00.000Z');
+});
+
+test('saved history uses its own client switch for every modality', async () => {
+  const { studyAutoReportingEnabled } = await import('../src/autoReporting');
+  for (const modality of ['XR', 'CT', 'MR', 'MG', 'PT', 'US', 'SPECIALXRAY']) {
+    const study = { modalities: [modality], historySavedAt: new Date() };
+    assert.equal(studyAutoReportingEnabled({ autoReportingModalities: [] }, study), true);
+    assert.equal(studyAutoReportingEnabled({ autoReportingModalities: [modality], autoSendAfterHistorySave: false }, study), false);
+  }
+  assert.equal(studyAutoReportingEnabled({ autoReportingModalities: ['CT'], autoSendAfterHistorySave: false }, { modalities: ['CT'] }), true);
+  assert.equal(studyAutoReportingEnabled({ autoReportingModalities: [], autoSendAfterHistorySave: true }, { modalities: ['CT'] }), false);
+});
+
+
+test('only Save details with actual indication/history or a new attachment triggers the history countdown', async () => {
+  const { shouldStartHistoryAutoSend } = await import('../src/autoReporting');
+  assert.equal(shouldStartHistoryAutoSend(true, 'Chest pain', 0, false), true);
+  assert.equal(shouldStartHistoryAutoSend(true, '', 1, false), true);
+  assert.equal(shouldStartHistoryAutoSend(false, 'Chest pain', 1, false), false);
+  assert.equal(shouldStartHistoryAutoSend(true, '  ', 0, false), false);
+  assert.equal(shouldStartHistoryAutoSend(true, 'Ignored text', 0, true), false);
+});
+
+
+test('saving additional files restarts the full twenty-minute countdown and supersedes the old deadline', async () => {
+  const { historyAutoSubmitAt, shouldStartHistoryAutoSend } = await import('../src/autoReporting');
+  const readyAt = new Date('2026-11-23T10:00:00Z');
+  const firstSave = new Date('2026-11-23T10:02:00Z');
+  const laterSave = new Date('2026-11-23T10:17:00Z');
+  const firstDue = historyAutoSubmitAt(firstSave, readyAt, firstSave);
+  assert.equal(shouldStartHistoryAutoSend(true, '', 2, true), true);
+  const resetDue = historyAutoSubmitAt(laterSave, readyAt, laterSave);
+  assert.equal(firstDue.toISOString(), '2026-11-23T10:22:00.000Z');
+  assert.equal(resetDue.toISOString(), '2026-11-23T10:37:00.000Z');
+  assert.ok(resetDue > firstDue);
+  assert.equal(resetDue.getTime() - laterSave.getTime(), 20 * 60 * 1000);
+});

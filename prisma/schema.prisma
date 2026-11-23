@@ -103,6 +103,7 @@ model Client {
   email                  String
   billingDiscountPercent Float                     @default(0)
   studySyncEnabled       Boolean                   @default(false)
+  autoSendAfterHistorySave Boolean @default(true)
   autoReportingModalities String[]                 @default(["XR"])
   demoModeEnabled        Boolean                   @default(false)
   demoStudyLimit         Int?
@@ -1107,6 +1108,7 @@ model AvailableBridgeStudy {
   archivePath        String?
   clinicalIndication String?
   submittedAt        DateTime?
+  historySavedAt     DateTime?
   autoSubmitAt       DateTime?
   autoSubmitBlocked  Boolean                 @default(false)
   submittedInstanceCount Int                 @default(0)

@@ -1,0 +1,124 @@
+{
+  "info": {
+    "name": "DecXpert PACS - Renewist study termination",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "Set base_url, the inbound API key, job IDs and reason. No request-ID header is required: identical requests automatically replay the original result. This performs a real termination when pointed at a live portal."
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "https://YOUR-PORTAL-DOMAIN"
+    },
+    {
+      "key": "renewist_inbound_api_key",
+      "value": ""
+    },
+    {
+      "key": "dectrocel_job_id",
+      "value": ""
+    },
+    {
+      "key": "renewist_job_id",
+      "value": ""
+    },
+    {
+      "key": "termination_reason",
+      "value": "Study images are incomplete; repeat acquisition is required."
+    }
+  ],
+  "item": [
+    {
+      "name": "Terminate reporting study",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "X-API-KEY",
+            "value": "{{renewist_inbound_api_key}}"
+          }
+        ],
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            {
+              "key": "dectrocel_job_id",
+              "value": "{{dectrocel_job_id}}",
+              "type": "text"
+            },
+            {
+              "key": "reason",
+              "value": "{{termination_reason}}",
+              "type": "text"
+            },
+            {
+              "key": "renewist_job_id",
+              "value": "{{renewist_job_id}}",
+              "type": "text",
+              "disabled": true
+            }
+          ]
+        },
+        "url": "{{base_url}}/api/v1/integrations/renewist/studies/terminate-processing"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Accepted\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Attempt cancelled with a reason\", function () { const body = pm.response.json(); pm.expect(body.status).to.eql(\"CANCELLED\"); pm.expect(body.reason).to.eql(pm.variables.get(\"termination_reason\").trim()); });"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Replay the same termination",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "X-API-KEY",
+            "value": "{{renewist_inbound_api_key}}"
+          }
+        ],
+        "body": {
+          "mode": "formdata",
+          "formdata": [
+            {
+              "key": "dectrocel_job_id",
+              "value": "{{dectrocel_job_id}}",
+              "type": "text"
+            },
+            {
+              "key": "reason",
+              "value": "{{termination_reason}}",
+              "type": "text"
+            },
+            {
+              "key": "renewist_job_id",
+              "value": "{{renewist_job_id}}",
+              "type": "text",
+              "disabled": true
+            }
+          ]
+        },
+        "url": "{{base_url}}/api/v1/integrations/renewist/studies/terminate-processing"
+      },
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"Accepted\", function () { pm.response.to.have.status(200); });",
+              "pm.test(\"Attempt cancelled with a reason\", function () { const body = pm.response.json(); pm.expect(body.status).to.eql(\"CANCELLED\"); pm.expect(body.reason).to.eql(pm.variables.get(\"termination_reason\").trim()); });",
+              "pm.test(\"Idempotent replay\", function () { pm.expect(pm.response.json().duplicate).to.eql(true); });"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

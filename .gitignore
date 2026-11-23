@@ -39,3 +39,4 @@ server/testing/
 !server/telegramDisabled.test.ts
 !server/bridgeStreaming.test.ts
 !server/studyStorage.test.ts
+!server/renewistTermination.test.ts

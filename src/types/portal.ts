@@ -158,6 +158,7 @@ export type Client = {
   billingDiscountPercent: number;
   studySyncEnabled?: boolean;
   autoReportingModalities?: string[];
+  autoSendAfterHistorySave?: boolean;
   demoModeEnabled?: boolean;
   demoStudyLimit?: number | null;
   status: ClientStatus;

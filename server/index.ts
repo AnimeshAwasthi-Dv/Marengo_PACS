@@ -25,7 +25,7 @@ import QRCode from 'qrcode'
 import { preferredCallWindows, normalizeCallPhone } from './callScheduling'
 import { externalViewerOrigin } from './viewer/externalViewer';
 import { classifyBreastXrayModalities } from '../src/mammography';
-import { autoReportingDelayMs, autoReportingEnabled } from '../src/autoReporting';
+import { autoReportingDelayMs, studyAutoReportingEnabled, historyAutoSubmitAt, shouldStartHistoryAutoSend } from '../src/autoReporting';
 import { modalityCodes } from '../src/modalities';
 import { nonOverlapping } from './runtime/tasks';
 import { findExecutable } from './platform/tools';
@@ -1012,22 +1012,22 @@ app.get('/api/admin/clients/:clientId/billing-usage', requireAuth, requireSuperA
 })
 
 app.patch('/api/admin/clients/:clientId/auto-reporting', requireAuth, requireSuperAdmin, async (req, res) => {
-  const body = z.object({ modalities: z.array(z.enum(modalityCodes)).max(modalityCodes.length) }).parse(req.body)
+  const body = z.object({ modalities: z.array(z.enum(modalityCodes)).max(modalityCodes.length).optional(), autoSendAfterHistorySave: z.boolean().optional() }).refine(value => value.modalities !== undefined || value.autoSendAfterHistorySave !== undefined).parse(req.body)
   const clientId = String(req.params.clientId)
-  const modalities = [...new Set(body.modalities)]
+  const modalities = body.modalities ? [...new Set(body.modalities)] : undefined
   const client = await prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM clients WHERE id = ${clientId} FOR NO KEY UPDATE`
     const current = await tx.client.findUniqueOrThrow({ where: { id: clientId } })
     if (current.kind !== 'CENTER') throw new Error('Automatic reporting is configured per center')
-    const updated = await tx.client.update({ where: { id: clientId }, data: { autoReportingModalities: modalities } })
-    const pending = await tx.availableBridgeStudy.findMany({ where: { clientId, processingJobId: null, autoSubmitAt: { not: null } }, select: { id: true, modalities: true, studyDescription: true } })
-    const cancelled = pending.filter(study => !autoReportingEnabled(modalities, study)).map(study => study.id)
+    const updated = await tx.client.update({ where: { id: clientId }, data: { autoReportingModalities: modalities, autoSendAfterHistorySave: body.autoSendAfterHistorySave } })
+    const pending = await tx.availableBridgeStudy.findMany({ where: { clientId, processingJobId: null, autoSubmitAt: { not: null } }, select: { id: true, modalities: true, studyDescription: true, historySavedAt: true } })
+    const cancelled = pending.filter(study => !studyAutoReportingEnabled(updated, study)).map(study => study.id)
     if (cancelled.length) await tx.availableBridgeStudy.updateMany({ where: { id: { in: cancelled }, processingJobId: null }, data: { autoSubmitAt: null } })
-    await tx.auditLog.create({ data: { clientId, actorUserId: req.user!.sub, action: 'CENTER_AUTO_REPORTING_UPDATED', metadata: { before: current.autoReportingModalities, modalities, cancelledCount: cancelled.length } } })
+    await tx.auditLog.create({ data: { clientId, actorUserId: req.user!.sub, action: 'CENTER_AUTO_REPORTING_UPDATED', metadata: { before: { modalities: current.autoReportingModalities, autoSendAfterHistorySave: current.autoSendAfterHistorySave }, modalities, autoSendAfterHistorySave: updated.autoSendAfterHistorySave, cancelledCount: cancelled.length } } })
     return updated
   })
   await invalidateDashboardCaches()
-  res.json({ id: client.id, autoReportingModalities: client.autoReportingModalities })
+  res.json({ id: client.id, autoReportingModalities: client.autoReportingModalities, autoSendAfterHistorySave: client.autoSendAfterHistorySave })
 })
 
 app.patch('/api/admin/clients/:clientId/location', requireAuth, requireSuperAdmin, async (req, res) => {
@@ -2282,6 +2282,10 @@ app.post('/api/client/study-sync/manual-upload/:modality', requireAuth, requireC
       })
     res.status(201).json({ study: formatBridgeStudyForClient(updated), renewist_job_queued: false })
   } catch (error) {
+    // The database guard also covers deletions racing with a manual upload.
+    if (error instanceof Error && error.message.includes('Study was deleted by an administrator')) {
+      return res.status(410).json({ message: 'This study was deleted by an administrator. Ask an administrator to authorize reimport before uploading it again.' })
+    }
     res.status(400).json({ message: error instanceof Error ? error.message : 'Unable to park manual study upload' })
   }
 })
@@ -2379,17 +2383,22 @@ app.post('/api/client/study-sync/available-studies/:studyId/additional-info', re
     const submission = await saveBridgeStudySubmission(req, clientId, study.id)
     try {
       const updated = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM clients WHERE id = ${clientId} FOR NO KEY UPDATE`
+        const client = await tx.client.findUniqueOrThrow({ where: { id: clientId } })
         await tx.$queryRaw`SELECT id FROM available_bridge_studies WHERE id = ${study.id} FOR UPDATE`
         const current = await tx.availableBridgeStudy.findUniqueOrThrow({
           where: { id: study.id },
-          select: { processingJobId: true, clinicalIndication: true, attachments: { select: { id: true } } },
+          select: { processingJobId: true, clinicalIndication: true, availabilityStatus: true, archivePath: true, autoSubmitBlocked: true, readyAt: true, historySavedAt: true },
         })
         if (current.processingJobId) throw new Error('Study has already been submitted; clinical history can no longer be changed.')
-        if (current.attachments.length + submission.attachments.length > 5) throw new Error('Upload up to 5 supporting files per study.')
+        const startHistoryAutoSend = shouldStartHistoryAutoSend(req.query.startHistoryAutoSend === '1' || Boolean(current.historySavedAt && submission.attachments.length), submission.clinicalIndication, submission.attachments.length, submission.noClinicalIndication)
+        const savedAt = new Date()
         await tx.bridgeStudyAttachment.createMany({ data: submission.attachments })
         await tx.availableBridgeStudy.update({
           where: { id: study.id },
           data: {
+            historySavedAt: startHistoryAutoSend ? savedAt : undefined,
+            autoSubmitAt: !startHistoryAutoSend ? undefined : client.status === 'ACTIVE' && client.autoSendAfterHistorySave && !current.autoSubmitBlocked && current.availabilityStatus === 'Available' && current.archivePath ? historyAutoSubmitAt(savedAt, current.readyAt, savedAt) : null,
             clinicalIndication: submission.noClinicalIndication ? null : submission.clinicalIndication || current.clinicalIndication,
           },
         })
@@ -2406,6 +2415,8 @@ app.post('/api/client/study-sync/available-studies/:studyId/additional-info', re
           include: { dispatchRequests: { orderBy: { createdAt: 'desc' }, take: 1 }, attachments: { orderBy: { createdAt: 'desc' } }, processingJob: true },
         })
       })
+      if (updated.autoSubmitAt) await sendMessage('study-dispatch', messageId('study-dispatch', study.id, updated.autoSubmitAt.getTime()), { clientId, studyId: study.id }, { delayMs: updated.autoSubmitAt.getTime() - Date.now() }).catch(() => console.error('Study history saved; scheduled dispatch will be recovered by the sweep'))
+      await invalidateDashboardCaches().catch(() => console.error('Study history saved; dashboard cache invalidation failed'))
       res.status(200).json({ study: formatBridgeStudyForClient(updated) })
     } catch (error) {
       await Promise.all(submission.attachments.map((attachment) => fs.rm(attachment.filePath, { force: true }).catch(() => undefined)))
@@ -5373,15 +5384,18 @@ async function autoQueueAvailableStudyForRenewist(input: {
   const archiveMetadata = await extractDicomStudyMetadata(study.archivePath).catch(() => ({}))
   const dicomMetadata = mergeDicomMetadata(bridgeStudyDicomMetadata(study), archiveMetadata)
   const serviceStudy = bridgeStudyWithMetadata(study, archiveMetadata)
-  // Only receipt of a complete upload schedules a new countdown; old manual studies are never swept in.
+  // Saved history waits for complete receipt. Scheduling uses the current row under the same locks as Save details.
   if (!input.dispatchDue) {
     await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM clients WHERE id = ${input.clientId} FOR NO KEY UPDATE`
       const client = await tx.client.findUniqueOrThrow({ where: { id: input.clientId } })
-      if (client.status !== 'ACTIVE' || !autoReportingEnabled(client.autoReportingModalities, serviceStudy)) return
+      await tx.$queryRaw`SELECT id FROM available_bridge_studies WHERE id = ${study.id} FOR UPDATE`
+      const current = await tx.availableBridgeStudy.findUniqueOrThrow({ where: { id: study.id } })
+      const currentMetadata = { ...serviceStudy, historySavedAt: current.historySavedAt }
+      if (client.status !== 'ACTIVE' || !studyAutoReportingEnabled(client, currentMetadata)) return
       await tx.availableBridgeStudy.updateMany({
-        where: { id: study.id, processingJobId: null, autoSubmitAt: null, autoSubmitBlocked: false, availabilityStatus: 'Available' },
-        data: { autoSubmitAt: new Date(Date.now() + autoReportingDelayMs(serviceStudy)), modalities: serviceStudy.modalities, studyDescription: serviceStudy.studyDescription },
+        where: { id: study.id, processingJobId: null, ...(current.historySavedAt && current.readyAt ? {} : { autoSubmitAt: null }), autoSubmitBlocked: false, availabilityStatus: 'Available' },
+        data: { autoSubmitAt: current.historySavedAt ? historyAutoSubmitAt(current.historySavedAt, current.readyAt, new Date()) : new Date(Date.now() + autoReportingDelayMs(serviceStudy)), modalities: serviceStudy.modalities, studyDescription: serviceStudy.studyDescription },
       })
     })
     return null
@@ -5405,9 +5419,16 @@ async function autoQueueAvailableStudyForRenewist(input: {
     const client = await tx.client.findUniqueOrThrow({ where: { id: input.clientId } })
     const current = await tx.availableBridgeStudy.findUnique({ where: { id: study.id }, include: { attachments: true } })
     if (!current || current.autoSubmitBlocked || current.processingJobId || !current.autoSubmitAt || current.autoSubmitAt.getTime() > Date.now() || current.availabilityStatus !== 'Available') return null
-    if (client.status !== 'ACTIVE' || !autoReportingEnabled(client.autoReportingModalities, current)) {
+    if (client.status !== 'ACTIVE' || !studyAutoReportingEnabled(client, current)) {
       await tx.availableBridgeStudy.update({ where: { id: study.id }, data: { autoSubmitAt: null } })
       return null
+    }
+    if (current.historySavedAt && current.readyAt) {
+      const dueAt = historyAutoSubmitAt(current.historySavedAt, current.readyAt, new Date())
+      if (dueAt > new Date()) {
+        await tx.availableBridgeStudy.update({ where: { id: current.id }, data: { autoSubmitAt: dueAt } })
+        return null
+      }
     }
     const selectedPriority = current.priority === 'URGENT' ? 'URGENT' : 'REGULAR'
     const processingJob = await tx.processingJob.create({
@@ -8104,7 +8125,7 @@ async function saveBridgeStudySubmission(req: Request, clientId: string, bridgeS
     const attachments: Array<{ clientId: string; bridgeStudyId: string; originalName: string; storedName: string; filePath: string; mimeType?: string; sizeBytes: bigint; uploadedBy?: string }> = []
     const writes: Promise<void>[] = []
     let failed = false
-    const busboy = Busboy({ headers: req.headers, limits: { files: 5, fileSize: 512 * 1024 * 1024, fields: 10 } })
+    const busboy = Busboy({ headers: req.headers, limits: { fields: 10 } })
     const fail = (error: Error) => {
       if (failed) return
       failed = true
@@ -8112,7 +8133,6 @@ async function saveBridgeStudySubmission(req: Request, clientId: string, bridgeS
       reject(error)
     }
     busboy.on('field', (name, value) => { fields[name] = value })
-    busboy.on('filesLimit', () => fail(new Error('Upload a maximum of 5 supporting files')))
     busboy.on('file', (_name, file, info) => {
       if (!info.filename) {
         file.resume()
@@ -8124,7 +8144,6 @@ async function saveBridgeStudySubmission(req: Request, clientId: string, bridgeS
       const output = fsSync.createWriteStream(filePath)
       let sizeBytes = 0
       file.on('data', (chunk: Buffer) => { sizeBytes += chunk.length })
-      file.on('limit', () => fail(new Error(`${originalName} exceeds the 512 MB supporting file limit`)))
       file.on('error', fail)
       output.on('error', fail)
       file.pipe(output)
@@ -8144,7 +8163,7 @@ async function saveBridgeStudySubmission(req: Request, clientId: string, bridgeS
         const requestedArchiveFileIds = (() => {
           try {
             const parsed = JSON.parse(fields.patient_archive_file_ids ?? '[]')
-            return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string').slice(0, 5) : []
+            return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : []
           } catch {
             return []
           }
@@ -8152,18 +8171,16 @@ async function saveBridgeStudySubmission(req: Request, clientId: string, bridgeS
         const requestedReportIds = (() => {
           try {
             const parsed = JSON.parse(fields.patient_report_ids ?? '[]')
-            return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string').slice(0, 5) : []
+            return Array.isArray(parsed) ? parsed.filter((value): value is string => typeof value === 'string') : []
           } catch {
             return []
           }
         })()
-        if (requestedArchiveFileIds.length + requestedReportIds.length + attachments.length > 5) throw new Error('Select a maximum of 5 supporting documents in total')
         if (requestedArchiveFileIds.length) {
           const profileFiles = await prisma.patientStudyArchiveFile.findMany({
             where: { id: { in: requestedArchiveFileIds }, role: { not: 'STUDY' }, archive: { clientId } },
           })
           if (profileFiles.length !== new Set(requestedArchiveFileIds).size) throw new Error('One or more selected patient documents are unavailable')
-          if (attachments.length + profileFiles.length > 5) throw new Error('Select a maximum of 5 supporting documents in total')
           for (const profileFile of profileFiles) {
             if (!isPathInside(uploadsPath, profileFile.filePath) || !fsSync.existsSync(profileFile.filePath)) throw new Error(`${profileFile.originalName} is unavailable`)
             const originalName = safeBridgeFileName(profileFile.originalName)
@@ -8371,7 +8388,7 @@ async function buildStudySyncApiDetails(client: { id: string; code: string; name
       bridgeEnabled: 'When bridge is enabled, bridge APIs park studies in the client Available study dashboard. AI processing starts only after the client submits that parked study from the portal.',
       bridgeDisabled: 'When bridge is disabled, configure the client PACS once to C-STORE all modalities to directPacs.incoming. Generated reports are pushed to directPacs.outgoing.',
       receivingStatus: 'Call markReceiving when C-STORE starts so the portal shows Receiving. Call parkStudy or uploadStudy when the study is complete; the portal then shows Available.',
-      reportingStart: 'The client user opens Available study, adds clinical indication and up to 5 supporting files, then sends the uploaded study to the processing pipeline.',
+      reportingStart: 'The client user opens Available study, adds clinical indication and supporting files, then sends the uploaded study to the processing pipeline.',
     },
   }
 }
