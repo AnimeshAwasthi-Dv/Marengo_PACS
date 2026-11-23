@@ -76,7 +76,7 @@ workspaceRouter.route(['/studies/:studyId/terminate-processing', '/studies/:stud
         data: {
           processingJobId: null,
           workflowStatus: nextStatus,
-          autoSubmitAt: null,
+          autoSubmitAt: null, modalityAutoSubmitAt: null, historyAutoSubmitAt: null,
           autoSubmitBlocked: true,
           selectedAt: null,
           submittedAt: null,

@@ -101,7 +101,7 @@ export async function terminateRenewistStudy(db: Pick<PrismaClient, '$transactio
     })
     if (updated.count !== 1) throw new RenewistTerminationError(409, 'STUDY_CHANGED', 'The processing job changed; retry after refreshing', true)
     await tx.availableBridgeStudy.update({ where: { id: study.id }, data: {
-      processingJobId: null, workflowStatus: 'Available', autoSubmitAt: null, autoSubmitBlocked: true, selectedAt: null, submittedAt: null,
+      processingJobId: null, workflowStatus: 'Available', autoSubmitAt: null, modalityAutoSubmitAt: null, historyAutoSubmitAt: null, autoSubmitBlocked: true, selectedAt: null, submittedAt: null,
     } })
     await tx.bridgeDispatchRequest.updateMany({ where: { availableStudyId: study.id, status: { in: ['Pending', 'Acknowledged', 'Sending'] } }, data: { status: 'Cancelled' } })
     await tx.providerJobMapping.updateMany({ where: { processingJobId: job.id, providerId: provider.id }, data: { status: 'CANCELLED' } })

@@ -28,8 +28,17 @@ export function autoReportingCountdown(dueAt: string, now: number) {
 
 export const HISTORY_AUTO_REPORTING_DELAY_MS = 20 * 60 * 1000;
 
-export function studyAutoReportingEnabled(client: { autoReportingModalities: string[]; autoSendAfterHistorySave?: boolean }, study: { modalities: string[]; studyDescription?: string | null; historySavedAt?: Date | null }) {
-  return study.historySavedAt ? client.autoSendAfterHistorySave !== false : autoReportingEnabled(client.autoReportingModalities, study);
+/** Each setting controls only its own stored deadline; autoSubmitAt is the next eligible dispatch. */
+export function automaticReportingTimers(
+  client: { autoReportingModalities: string[]; autoSendAfterHistorySave?: boolean },
+  study: { modalities: string[]; studyDescription?: string | null; modalityAutoSubmitAt?: Date | null; historyAutoSubmitAt?: Date | null },
+) {
+  const modalityAutoSubmitAt = autoReportingEnabled(client.autoReportingModalities, study) ? study.modalityAutoSubmitAt ?? null : null;
+  const historyAutoSubmitAt = client.autoSendAfterHistorySave !== false ? study.historyAutoSubmitAt ?? null : null;
+  const autoSubmitAt = modalityAutoSubmitAt && historyAutoSubmitAt
+    ? new Date(Math.min(modalityAutoSubmitAt.getTime(), historyAutoSubmitAt.getTime()))
+    : modalityAutoSubmitAt ?? historyAutoSubmitAt;
+  return { modalityAutoSubmitAt, historyAutoSubmitAt, autoSubmitAt };
 }
 
 export function historyAutoSubmitAt(savedAt: Date, readyAt: Date | null, now: Date) {

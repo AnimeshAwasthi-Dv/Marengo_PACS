@@ -1796,14 +1796,17 @@ function ClientsView({
                   readOnly
                 />
               </div>
-              {selectedClient.kind !== "GROUP" && <section className="mt-5 rounded-lg border border-slate-200 p-4" aria-label="Automatic reporting settings">
-                <h3 className="font-semibold">Automatically send for reporting</h3>
+              {selectedClient.kind !== "GROUP" && <section className="mt-5 rounded-lg border border-slate-200 p-4" aria-label="Clinical history auto-send settings">
+                <h3 className="font-semibold">Auto-send after saving clinical indication / history</h3>
                 <div className="mt-4 flex items-center justify-between gap-3 rounded-md border border-slate-200 p-3 text-sm font-semibold">
                   <span>Auto-send after saving indication / history</span>
                   <button type="button" role="switch" aria-checked={selectedClient.autoSendAfterHistorySave !== false} aria-label="Auto-send after saving indication or history" disabled={savingAutoReporting} onClick={() => void setHistoryAutoReporting(selectedClient, selectedClient.autoSendAfterHistorySave === false)} className={`relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-50 ${selectedClient.autoSendAfterHistorySave !== false ? "bg-sky-600" : "bg-slate-300"}`}><span className={`absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all ${selectedClient.autoSendAfterHistorySave !== false ? "left-5" : "left-0.5"}`} /></button>
                 </div>
-                <p className="mt-2 text-xs text-slate-500">Saving indication / history starts a fresh 20-minute countdown once the complete study is received. This setting applies to every modality. Disabling it cancels automatic sends for studies with saved history; manual sending remains available.</p>
-                <p className="mt-1 text-sm text-slate-500">Choose modalities for this center. Before history is saved, routine X-rays wait three minutes; other new studies wait five minutes after the upload is ready, allowing staff to save indication and history. Reporting TAT starts when sent.</p>
+                <p className="mt-2 text-xs text-slate-500">Save details starts a 20-minute timer once the complete study is received. Saving more files resets this timer. Enabled by default for all modalities. This switch controls only the clinical history timer.</p>
+                </section>}
+              {selectedClient.kind !== "GROUP" && <section className="mt-5 rounded-lg border border-slate-200 p-4" aria-label="Automatic reporting settings">
+                <h3 className="font-semibold">Auto-send for reporting by modality</h3>
+                <p className="mt-1 text-sm text-slate-500">Routine X-rays wait three minutes; other enabled modalities wait five minutes after the complete upload is ready. These switches operate independently of the clinical history timer.</p>
                 <div className="mt-4 grid gap-3 sm:grid-cols-2">
                   {modalityCodes.map(code => {
                     const enabled = (selectedClient.autoReportingModalities ?? ["XR"]).includes(code);
@@ -1813,7 +1816,7 @@ function ClientsView({
                     </div>;
                   })}
                 </div>
-                <p className="mt-3 text-xs text-slate-500">Modality switches apply before indication / history is saved. The history setting above controls studies after saving. Turning a modality on applies to new uploads.</p>
+                <p className="mt-3 text-xs text-slate-500">Turning off a modality cancels only its modality timer. Turning off the clinical history switch cancels only the 20-minute timer. If both features are enabled, the earlier eligible timer sends the study once.</p>
               </section>}
               <form className="mt-5 grid gap-3 rounded-lg border border-slate-200 p-4 sm:grid-cols-[1fr_auto]" onSubmit={event => void saveCenterLocation(selectedClient, event)}>
                 <TextInput label="City / location sent to Renewist" value={centerLocation} onChange={setCenterLocation} maxLength={120} />

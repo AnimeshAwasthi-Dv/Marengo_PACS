@@ -85,17 +85,34 @@ test('history auto-send starts twenty minutes after the later of save and comple
   assert.equal(historyAutoSubmitAt(saved, null, ready).toISOString(), '2026-11-23T10:30:00.000Z');
 });
 
-test('saved history uses its own client switch for every modality', async () => {
-  const { studyAutoReportingEnabled } = await import('../src/autoReporting');
+test('modality and history switches independently control their own deadlines', async () => {
+  const { automaticReportingTimers } = await import('../src/autoReporting');
+  const modalityDeadline = new Date('2026-11-23T10:03:00Z');
+  const historyDeadline = new Date('2026-11-23T10:20:00Z');
   for (const modality of ['XR', 'CT', 'MR', 'MG', 'PT', 'US', 'SPECIALXRAY']) {
-    const study = { modalities: [modality], historySavedAt: new Date() };
-    assert.equal(studyAutoReportingEnabled({ autoReportingModalities: [] }, study), true);
-    assert.equal(studyAutoReportingEnabled({ autoReportingModalities: [modality], autoSendAfterHistorySave: false }, study), false);
+    const study = { modalities: [modality], modalityAutoSubmitAt: modalityDeadline, historyAutoSubmitAt: historyDeadline };
+    const historyOnly = automaticReportingTimers({ autoReportingModalities: [] }, study);
+    assert.equal(historyOnly.modalityAutoSubmitAt, null);
+    assert.equal(historyOnly.autoSubmitAt, historyDeadline);
+    const modalityOnly = automaticReportingTimers({ autoReportingModalities: [modality], autoSendAfterHistorySave: false }, study);
+    assert.equal(modalityOnly.historyAutoSubmitAt, null);
+    assert.equal(modalityOnly.autoSubmitAt, modalityDeadline);
+    assert.equal(automaticReportingTimers({ autoReportingModalities: [], autoSendAfterHistorySave: false }, study).autoSubmitAt, null);
+    assert.equal(automaticReportingTimers({ autoReportingModalities: [modality], autoSendAfterHistorySave: true }, study).autoSubmitAt?.getTime(), modalityDeadline.getTime());
   }
-  assert.equal(studyAutoReportingEnabled({ autoReportingModalities: ['CT'], autoSendAfterHistorySave: false }, { modalities: ['CT'] }), true);
-  assert.equal(studyAutoReportingEnabled({ autoReportingModalities: [], autoSendAfterHistorySave: true }, { modalities: ['CT'] }), false);
 });
 
+test('resetting history leaves the independent modality deadline unchanged', async () => {
+  const { automaticReportingTimers, historyAutoSubmitAt } = await import('../src/autoReporting');
+  const client = { autoReportingModalities: ['CT'], autoSendAfterHistorySave: true };
+  const modalityDeadline = new Date('2026-11-23T10:05:00Z');
+  const laterSave = new Date('2026-11-23T10:04:00Z');
+  const timers = automaticReportingTimers(client, { modalities: ['CT'], modalityAutoSubmitAt: modalityDeadline, historyAutoSubmitAt: historyAutoSubmitAt(laterSave, new Date('2026-11-23T10:00:00Z'), laterSave) });
+  assert.equal(timers.modalityAutoSubmitAt, modalityDeadline);
+  assert.equal(timers.historyAutoSubmitAt?.toISOString(), '2026-11-23T10:24:00.000Z');
+  assert.equal(timers.autoSubmitAt?.toISOString(), '2026-11-23T10:05:00.000Z');
+  assert.equal(automaticReportingTimers({ ...client, autoReportingModalities: [] }, { modalities: ['CT'], ...timers }).autoSubmitAt?.toISOString(), '2026-11-23T10:24:00.000Z');
+});
 
 test('only Save details with actual indication/history or a new attachment triggers the history countdown', async () => {
   const { shouldStartHistoryAutoSend } = await import('../src/autoReporting');
@@ -119,4 +136,17 @@ test('saving additional files restarts the full twenty-minute countdown and supe
   assert.equal(resetDue.toISOString(), '2026-11-23T10:37:00.000Z');
   assert.ok(resetDue > firstDue);
   assert.equal(resetDue.getTime() - laterSave.getTime(), 20 * 60 * 1000);
+});
+
+
+test('enabled switches alone do not arm a timer and either independent workflow can be due first', async () => {
+  const { automaticReportingTimers } = await import('../src/autoReporting');
+  const client = { autoReportingModalities: ['CT'], autoSendAfterHistorySave: true };
+  assert.equal(automaticReportingTimers(client, { modalities: ['CT'] }).autoSubmitAt, null);
+  const historyDeadline = new Date('2026-11-23T10:20:00Z');
+  const modalityDeadline = new Date('2026-11-23T10:25:00Z');
+  const study = { modalities: ['CT'], historyAutoSubmitAt: historyDeadline, modalityAutoSubmitAt: modalityDeadline };
+  assert.equal(automaticReportingTimers(client, study).autoSubmitAt?.getTime(), historyDeadline.getTime());
+  assert.equal(automaticReportingTimers({ ...client, autoSendAfterHistorySave: false }, study).autoSubmitAt, modalityDeadline);
+  assert.deepEqual(client.autoReportingModalities, ['CT']);
 });

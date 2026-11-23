@@ -25,7 +25,7 @@ import QRCode from 'qrcode'
 import { preferredCallWindows, normalizeCallPhone } from './callScheduling'
 import { externalViewerOrigin } from './viewer/externalViewer';
 import { classifyBreastXrayModalities } from '../src/mammography';
-import { autoReportingDelayMs, studyAutoReportingEnabled, historyAutoSubmitAt, shouldStartHistoryAutoSend } from '../src/autoReporting';
+import { autoReportingDelayMs, autoReportingEnabled, automaticReportingTimers, historyAutoSubmitAt, shouldStartHistoryAutoSend } from '../src/autoReporting';
 import { modalityCodes } from '../src/modalities';
 import { nonOverlapping } from './runtime/tasks';
 import { findExecutable } from './platform/tools';
@@ -1020,10 +1020,17 @@ app.patch('/api/admin/clients/:clientId/auto-reporting', requireAuth, requireSup
     const current = await tx.client.findUniqueOrThrow({ where: { id: clientId } })
     if (current.kind !== 'CENTER') throw new Error('Automatic reporting is configured per center')
     const updated = await tx.client.update({ where: { id: clientId }, data: { autoReportingModalities: modalities, autoSendAfterHistorySave: body.autoSendAfterHistorySave } })
-    const pending = await tx.availableBridgeStudy.findMany({ where: { clientId, processingJobId: null, autoSubmitAt: { not: null } }, select: { id: true, modalities: true, studyDescription: true, historySavedAt: true } })
-    const cancelled = pending.filter(study => !studyAutoReportingEnabled(updated, study)).map(study => study.id)
-    if (cancelled.length) await tx.availableBridgeStudy.updateMany({ where: { id: { in: cancelled }, processingJobId: null }, data: { autoSubmitAt: null } })
-    await tx.auditLog.create({ data: { clientId, actorUserId: req.user!.sub, action: 'CENTER_AUTO_REPORTING_UPDATED', metadata: { before: { modalities: current.autoReportingModalities, autoSendAfterHistorySave: current.autoSendAfterHistorySave }, modalities, autoSendAfterHistorySave: updated.autoSendAfterHistorySave, cancelledCount: cancelled.length } } })
+    const pending = await tx.availableBridgeStudy.findMany({
+      where: { clientId, processingJobId: null, autoSubmitAt: { not: null } },
+      select: { id: true, modalities: true, studyDescription: true, modalityAutoSubmitAt: true, historyAutoSubmitAt: true },
+    })
+    let cancelledCount = 0
+    for (const study of pending) {
+      const timers = automaticReportingTimers(updated, study)
+      if (!timers.autoSubmitAt) cancelledCount++
+      await tx.availableBridgeStudy.update({ where: { id: study.id }, data: timers })
+    }
+    await tx.auditLog.create({ data: { clientId, actorUserId: req.user!.sub, action: 'CENTER_AUTO_REPORTING_UPDATED', metadata: { before: { modalities: current.autoReportingModalities, autoSendAfterHistorySave: current.autoSendAfterHistorySave }, modalities, autoSendAfterHistorySave: updated.autoSendAfterHistorySave, cancelledCount } } })
     return updated
   })
   await invalidateDashboardCaches()
@@ -2342,7 +2349,7 @@ app.post('/api/client/study-sync/available-studies/:studyId/submit', requireAuth
           clinicalIndication: submission.noClinicalIndication ? null : submission.clinicalIndication || null,
           workflowStatus: 'QueuedForRenewist',
           submittedInstanceCount: current.instanceCount,
-          autoSubmitAt: null,
+          autoSubmitAt: null, modalityAutoSubmitAt: null, historyAutoSubmitAt: null,
           priority: selectedPriority,
           selectedAt: new Date(),
           submittedAt: new Date(),
@@ -2388,17 +2395,22 @@ app.post('/api/client/study-sync/available-studies/:studyId/additional-info', re
         await tx.$queryRaw`SELECT id FROM available_bridge_studies WHERE id = ${study.id} FOR UPDATE`
         const current = await tx.availableBridgeStudy.findUniqueOrThrow({
           where: { id: study.id },
-          select: { processingJobId: true, clinicalIndication: true, availabilityStatus: true, archivePath: true, autoSubmitBlocked: true, readyAt: true, historySavedAt: true },
+          select: { processingJobId: true, clinicalIndication: true, availabilityStatus: true, archivePath: true, autoSubmitBlocked: true, readyAt: true, historySavedAt: true, modalities: true, studyDescription: true, modalityAutoSubmitAt: true, historyAutoSubmitAt: true },
         })
         if (current.processingJobId) throw new Error('Study has already been submitted; clinical history can no longer be changed.')
         const startHistoryAutoSend = shouldStartHistoryAutoSend(req.query.startHistoryAutoSend === '1' || Boolean(current.historySavedAt && submission.attachments.length), submission.clinicalIndication, submission.attachments.length, submission.noClinicalIndication)
         const savedAt = new Date()
+        const historyDeadline = startHistoryAutoSend
+          ? client.status === 'ACTIVE' && client.autoSendAfterHistorySave && !current.autoSubmitBlocked && current.availabilityStatus === 'Available' && current.archivePath
+            ? historyAutoSubmitAt(savedAt, current.readyAt, savedAt) : null
+          : current.historyAutoSubmitAt
+        const timers = automaticReportingTimers(client, { ...current, historyAutoSubmitAt: historyDeadline })
         await tx.bridgeStudyAttachment.createMany({ data: submission.attachments })
         await tx.availableBridgeStudy.update({
           where: { id: study.id },
           data: {
             historySavedAt: startHistoryAutoSend ? savedAt : undefined,
-            autoSubmitAt: !startHistoryAutoSend ? undefined : client.status === 'ACTIVE' && client.autoSendAfterHistorySave && !current.autoSubmitBlocked && current.availabilityStatus === 'Available' && current.archivePath ? historyAutoSubmitAt(savedAt, current.readyAt, savedAt) : null,
+            ...timers,
             clinicalIndication: submission.noClinicalIndication ? null : submission.clinicalIndication || current.clinicalIndication,
           },
         })
@@ -5341,7 +5353,7 @@ async function processLateStudyImages(studyId: string, previousCount: number) {
       nextJobId = nextJob.id
       await tx.processingJob.updateMany({ where: { id: previous.id, status: { in: ['failed', 'outbound_submission_failed'] } }, data: { status: 'cancelled', clinicalStatus: 'CANCELLED', submissionRetryAt: null, error: 'Superseded by expanded study submission' } })
     }
-    await tx.availableBridgeStudy.update({ where: { id: study.id }, data: { processingJobId: nextJobId, submittedInstanceCount: study.instanceCount, workflowStatus: 'QueuedForRenewist', submittedAt: new Date(), autoSubmitAt: null } })
+    await tx.availableBridgeStudy.update({ where: { id: study.id }, data: { processingJobId: nextJobId, submittedInstanceCount: study.instanceCount, workflowStatus: 'QueuedForRenewist', submittedAt: new Date(), autoSubmitAt: null, modalityAutoSubmitAt: null, historyAutoSubmitAt: null } })
     await tx.auditLog.create({ data: { clientId: study.clientId, action: 'LATE_IMAGES_AUTO_REPUSH_QUEUED', metadata: { studyId, previousProcessingJobId: previous.id, processingJobId: nextJobId, previousCount, instanceCount: study.instanceCount } } })
     await recordOperationalFailure('Late study images auto-repush', `${study.id}:${study.instanceCount}`, details, study.clientId, tx)
     return nextJobId
@@ -5358,7 +5370,7 @@ async function cancelDueAutomaticStudy(clientId: string, studyId: string, reason
       select: { processingJobId: true, autoSubmitAt: true, availabilityStatus: true, publicStudyId: true },
     })
     if (!current || current.processingJobId || !current.autoSubmitAt || current.autoSubmitAt > new Date() || current.availabilityStatus !== 'Available') return
-    await tx.availableBridgeStudy.update({ where: { id: studyId }, data: { autoSubmitAt: null } })
+    await tx.availableBridgeStudy.update({ where: { id: studyId }, data: { autoSubmitAt: null, modalityAutoSubmitAt: null, historyAutoSubmitAt: null } })
     await tx.auditLog.create({
       data: { clientId, action: 'STUDY_AUTO_SUBMISSION_CANCELLED', metadata: { studyId, publicStudyId: current.publicStudyId, reason } },
     })
@@ -5391,11 +5403,18 @@ async function autoQueueAvailableStudyForRenewist(input: {
       const client = await tx.client.findUniqueOrThrow({ where: { id: input.clientId } })
       await tx.$queryRaw`SELECT id FROM available_bridge_studies WHERE id = ${study.id} FOR UPDATE`
       const current = await tx.availableBridgeStudy.findUniqueOrThrow({ where: { id: study.id } })
-      const currentMetadata = { ...serviceStudy, historySavedAt: current.historySavedAt }
-      if (client.status !== 'ACTIVE' || !studyAutoReportingEnabled(client, currentMetadata)) return
-      await tx.availableBridgeStudy.updateMany({
-        where: { id: study.id, processingJobId: null, ...(current.historySavedAt && current.readyAt ? {} : { autoSubmitAt: null }), autoSubmitBlocked: false, availabilityStatus: 'Available' },
-        data: { autoSubmitAt: current.historySavedAt ? historyAutoSubmitAt(current.historySavedAt, current.readyAt, new Date()) : new Date(Date.now() + autoReportingDelayMs(serviceStudy)), modalities: serviceStudy.modalities, studyDescription: serviceStudy.studyDescription },
+      if (client.status !== 'ACTIVE' || current.processingJobId || current.autoSubmitBlocked || current.availabilityStatus !== 'Available' || !current.archivePath) return
+      const now = new Date()
+      const timers = automaticReportingTimers(client, {
+        ...serviceStudy,
+        modalityAutoSubmitAt: current.modalityAutoSubmitAt ?? (autoReportingEnabled(client.autoReportingModalities, serviceStudy) ? new Date(now.getTime() + autoReportingDelayMs(serviceStudy)) : null),
+        historyAutoSubmitAt: current.historySavedAt && client.autoSendAfterHistorySave
+          ? current.readyAt ? historyAutoSubmitAt(current.historySavedAt, current.readyAt, now) : current.historyAutoSubmitAt ?? historyAutoSubmitAt(current.historySavedAt, null, now)
+          : null,
+      })
+      await tx.availableBridgeStudy.update({
+        where: { id: study.id },
+        data: { ...timers, modalities: serviceStudy.modalities, studyDescription: serviceStudy.studyDescription },
       })
     })
     return null
@@ -5419,16 +5438,18 @@ async function autoQueueAvailableStudyForRenewist(input: {
     const client = await tx.client.findUniqueOrThrow({ where: { id: input.clientId } })
     const current = await tx.availableBridgeStudy.findUnique({ where: { id: study.id }, include: { attachments: true } })
     if (!current || current.autoSubmitBlocked || current.processingJobId || !current.autoSubmitAt || current.autoSubmitAt.getTime() > Date.now() || current.availabilityStatus !== 'Available') return null
-    if (client.status !== 'ACTIVE' || !studyAutoReportingEnabled(client, current)) {
-      await tx.availableBridgeStudy.update({ where: { id: study.id }, data: { autoSubmitAt: null } })
+    if (client.status !== 'ACTIVE') {
+      await tx.availableBridgeStudy.update({ where: { id: study.id }, data: { autoSubmitAt: null, modalityAutoSubmitAt: null, historyAutoSubmitAt: null } })
       return null
     }
-    if (current.historySavedAt && current.readyAt) {
-      const dueAt = historyAutoSubmitAt(current.historySavedAt, current.readyAt, new Date())
-      if (dueAt > new Date()) {
-        await tx.availableBridgeStudy.update({ where: { id: current.id }, data: { autoSubmitAt: dueAt } })
-        return null
-      }
+    const timers = automaticReportingTimers(client, {
+      ...current,
+      historyAutoSubmitAt: current.historyAutoSubmitAt && current.historySavedAt && current.readyAt
+        ? historyAutoSubmitAt(current.historySavedAt, current.readyAt, new Date()) : current.historyAutoSubmitAt,
+    })
+    if (!timers.autoSubmitAt || timers.autoSubmitAt > new Date()) {
+      await tx.availableBridgeStudy.update({ where: { id: current.id }, data: timers })
+      return null
     }
     const selectedPriority = current.priority === 'URGENT' ? 'URGENT' : 'REGULAR'
     const processingJob = await tx.processingJob.create({
@@ -5454,7 +5475,7 @@ async function autoQueueAvailableStudyForRenewist(input: {
     })
     await tx.availableBridgeStudy.update({
       where: { id: study.id },
-      data: { workflowStatus: 'QueuedForRenewist', submittedInstanceCount: current.instanceCount, autoSubmitAt: null, priority: selectedPriority, selectedAt: new Date(), submittedAt: new Date(), processingJobId: processingJob.id },
+      data: { workflowStatus: 'QueuedForRenewist', submittedInstanceCount: current.instanceCount, autoSubmitAt: null, modalityAutoSubmitAt: null, historyAutoSubmitAt: null, priority: selectedPriority, selectedAt: new Date(), submittedAt: new Date(), processingJobId: processingJob.id },
     })
     await tx.auditLog.create({
       data: { clientId: input.clientId, action: input.auditAction, metadata: { studyId: study.id, publicStudyId: study.publicStudyId, processingJobId: processingJob.id, serviceType: serviceSelection.serviceType, noClinicalIndication: !current.clinicalIndication } },

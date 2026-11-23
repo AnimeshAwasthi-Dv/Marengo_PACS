@@ -1108,6 +1108,8 @@ model AvailableBridgeStudy {
   archivePath        String?
   clinicalIndication String?
   submittedAt        DateTime?
+  modalityAutoSubmitAt DateTime?
+  historyAutoSubmitAt DateTime?
   historySavedAt     DateTime?
   autoSubmitAt       DateTime?
   autoSubmitBlocked  Boolean                 @default(false)
