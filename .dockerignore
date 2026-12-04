@@ -1,0 +1,14 @@
+node_modules
+.git
+.env
+.env.*
+!.env.example
+uploads
+dist
+artifacts
+backups
+billing-backups
+tmp
+*.log
+*.tsbuildinfo
+docs
