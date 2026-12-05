@@ -27,6 +27,27 @@ Caddy obtains HTTPS certificates automatically when the configured domain resolv
 
 The migration container completes before the app starts. Database files, uploads and HTTPS certificate state use persistent named volumes. Do not run `docker compose down -v` against a deployment you want to keep.
 
+## Renewist study archive lookup
+
+Renewist can retrieve the recorded S3 URL for a study assigned to its integration using
+`GET /api/v1/integrations/renewist/studies/s3-url?studyUid=<DICOM Study Instance UID>`.
+Send the inbound `RENEWIST_API_KEY` in the `X-API-KEY` header.
+
+```json
+{
+  "studyUid": "1.2.840.113619.2.55.3.1",
+  "s3Url": "s3://example-study-bucket/studies/example/study.zip"
+}
+```
+
+The response contains the stored S3 URI or HTTPS object URL. Access to a private
+S3 object requires Renewist's existing S3 permissions. Responses use
+`Cache-Control: no-store`.
+
+The endpoint returns `400` for an invalid UID, `401` for an invalid API key,
+`404` for a study unavailable to Renewist or missing an S3 archive, `409` for
+ambiguous mappings, and `503` when the lookup is disabled or unavailable.
+
 ## External DICOM viewer
 
 For referring-physician report links and radiologist callback requests, see [WhatsApp configuration](docs/WHATSAPP_REFERRING_PHYSICIAN.md).

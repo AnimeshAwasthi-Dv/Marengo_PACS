@@ -270,7 +270,9 @@ app.use(express.json({
     ;(req as typeof req & { rawBody?: Buffer }).rawBody = Buffer.from(buffer)
   },
 }))
-app.use(morgan(process.env.NODE_ENV === 'production' ? ':method :url :status :response-time ms' : 'dev', { skip: req => req.path === '/api/health' }))
+app.use(morgan(process.env.NODE_ENV === 'production' ? ':method :url :status :response-time ms' : 'dev', {
+  skip: req => req.path === '/api/health' || /^\/api\/(?:v1\/)?(?:integrations\/renewist|teleradiology\/dectrocel)\/studies\/s3-url\/?$/i.test(req.path),
+}))
 app.use('/api/client/study-sync', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate')
   res.setHeader('Pragma', 'no-cache')
