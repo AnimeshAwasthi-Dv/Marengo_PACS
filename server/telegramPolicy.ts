@@ -37,7 +37,7 @@ export function telegramConfig(env: NodeJS.ProcessEnv = process.env) {
     if (url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) portalUrl = url.href;
   } catch { /* Incomplete configuration is reported without exposing its values. */ }
   if (!token) missing.push('bot token');
-  if (!/^(-\d+|@[A-Za-z][A-Za-z0-9_]{4,})$/.test(chatId)) missing.push('group chat ID');
+  if (!/^(-\d+|\d+|@[A-Za-z][A-Za-z0-9_]{4,})$/.test(chatId)) missing.push('chat ID');
   if (!clientIds.length && !groupCode) missing.push('allowed center IDs or group code');
   if (!portalUrl) missing.push('public HTTPS portal URL');
   return { enabled: env.TELEGRAM_ENABLED === 'true', token, chatId, clientIds, groupCode, portalUrl, missing };
