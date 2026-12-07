@@ -11,7 +11,6 @@ export type ProviderStudySubmission = {
   aiReportHtml?: string | null
   studyZipPath?: string | null
   studyS3Url?: string | null
-  clinicalIndicationAttachmentS3Url?: string | null
   metadata?: Record<string, unknown>
 }
 

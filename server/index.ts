@@ -81,11 +81,11 @@ import { redactExchange } from './telegramPolicy'
 import { buildRadiologyReport } from './reportBuilder'
 import { downloadStoredObjectToFile, findStoredStudyObject, prepareViewerStudyObject, readStoredObject, storeObject, type StorageKind } from './reportStorage'
 import { bridgeStudyS3KeyCandidates, studyViewerStorageKind, studyObjectReference } from './lib/studyStorage'
-import { startStudyArchiveMaintenance, storeClinicalIndicationAttachments, storeOriginalStudy } from './services/studyArchive.service'
+import { startStudyArchiveMaintenance, storeOriginalStudy } from './services/studyArchive.service'
 import { closeRedis, invalidateDashboardCaches, redisGetJson, redisNamespace, redisPing, redisSetJson } from './redisCache'
 import { supportRouter } from './support'
 import { enqueueCallBookingNotification, enqueueStudyStatusNotification, startWhatsappOutboxWorker, whatsappRouter } from './whatsapp'
-import { aiServiceTypeForServiceType, cleanDicomText, extractDicomStudyMetadata, inferBridgeServiceType, saveIncomingUpload, serviceMatchesBridgeInference, serviceNameForType, serviceNames, serviceTypeForServiceName, zipDirectory, type DicomStudyMetadata, type ServiceType } from './uploadPipeline'
+import { aiServiceTypeForServiceType, cleanDicomText, extractDicomStudyMetadata, inferBridgeServiceType, prepareRenewistStudyZip, saveIncomingUpload, serviceMatchesBridgeInference, serviceNameForType, serviceNames, serviceTypeForServiceName, zipDirectory, type DicomStudyMetadata, type ServiceType } from './uploadPipeline'
 
 dotenv.config({
   path: process.env.LOAD_STORAGE_ENV === 'true' ? ['.env', '.env.storage'] : ['.env'],
@@ -4360,13 +4360,7 @@ app.post('/api/admin/processing-jobs/:jobId/retry-renewist', requireAuth, requir
     orderBy: { createdAt: 'desc' },
   })
   if (acceptedRequest) return res.status(409).json({ message: 'Renewist already accepted this study', requestId: acceptedRequest.requestId })
-  const bridgeStudy = await prisma.availableBridgeStudy.findUnique({ where: { processingJobId: jobId }, select: { archivePath: true } })
-  const existingStorage = getPreviousOriginalStudyStorage(job.upstreamStatus)
-    ?? originalStudyStorageFromArchivePath(bridgeStudy?.archivePath ?? job.uploadPath)
-  const existingStorageContainer = extractStorageContainer(job.upstreamStatus)
-    ?? (existingStorage ? { originalStudy: existingStorage } : null)
-  const hasStudyS3Url = Boolean(storedStudyUrl(existingStorage, bridgeStudy?.archivePath ?? job.uploadPath))
-  if (!hasStudyS3Url && !fsSync.existsSync(job.uploadPath)) return res.status(409).json({ message: 'The study archive is no longer available for submission' })
+  if (!fsSync.existsSync(job.uploadPath)) return res.status(409).json({ message: 'The study archive is no longer available for submission' })
 
   await prisma.$transaction([
     prisma.processingJob.update({
@@ -4380,7 +4374,6 @@ app.post('/api/admin/processing-jobs/:jobId/retry-renewist', requireAuth, requir
         completedAt: null,
         upstreamStatus: toPrismaJsonObject({
           state: 'queued_for_renewist_retry',
-          ...(existingStorageContainer ? { storage: existingStorageContainer } : {}),
           previousStatus: job.upstreamStatus,
           requestedAt: new Date().toISOString(),
         }),
@@ -5521,7 +5514,6 @@ async function processApplicationJob(jobId: string) {
     sizeBytes: String(attachment.sizeBytes),
   })) ?? []
   const directRenewistWorkflowType = 'TELERADIOLOGY_ONLY'
-  const existingStorageContainer = extractStorageContainer(queuedState)
 
   await prisma.processingJob.update({
     where: { id: job.id, status: { notIn: ['cancelled', 'completed', 'sent_to_pacs'] } },
@@ -5529,14 +5521,7 @@ async function processApplicationJob(jobId: string) {
       status: 'submitting_to_renewist',
       workflowType: directRenewistWorkflowType,
       clinicalStatus: 'SUBMITTING',
-      upstreamStatus: toPrismaJsonObject({
-        state: 'submitting_to_renewist',
-        workflowType: directRenewistWorkflowType,
-        priority: job.priority ?? 'REGULAR',
-        clinicalIndication,
-        dicomMetadata,
-        ...(existingStorageContainer ? { storage: existingStorageContainer } : {}),
-      }),
+      upstreamStatus: { state: 'submitting_to_renewist', workflowType: directRenewistWorkflowType, priority: job.priority ?? 'REGULAR', clinicalIndication, dicomMetadata },
     },
   })
   await prisma.availableBridgeStudy.updateMany({
@@ -5683,22 +5668,8 @@ async function queueTeleradiologyOnlyJob(input: {
   const billableUnits = billableUnitsForStudy(input.serviceName, input.serviceType, input.job.imageCount || Number(input.dicomMetadata.numberOfInstances ?? 1) || 1)
   const studyUid = input.dicomMetadata.studyInstanceUid ?? `APP-${input.job.id}`
   const modality = input.dicomMetadata.modality ?? defaultModalityForServiceType(input.serviceType)
-  const existingStorage = getPreviousOriginalStudyStorage(input.job.upstreamStatus)
-    ?? originalStudyStorageFromArchivePath(input.job.uploadPath)
   // A failed upload is retried in the background; the local ZIP stays until S3 has it (studyArchive.service).
-  const originalStudyStorage = (input.job.archiveState === 'STORED' || /^(s3|https?):\/\//i.test(input.job.uploadPath)) && storedStudyUrl(existingStorage, input.job.uploadPath)
-    ? existingStorage
-    : (await storeOriginalStudy(input.job)) ?? existingStorage
-  const existingAttachmentStorage = getPreviousStorageEntry(input.job.upstreamStatus, 'clinicalIndicationAttachment')
-  const clinicalAttachmentStorage = input.clinicalIndicationAttachments?.length
-    ? (storedStudyUrl(existingAttachmentStorage)
-        ? existingAttachmentStorage
-        : await storeClinicalIndicationAttachments(input.job.id, input.clinicalIndicationAttachments))
-    : null
-  const storagePayload = {
-    originalStudy: originalStudyStorage,
-    ...(clinicalAttachmentStorage ? { clinicalIndicationAttachment: clinicalAttachmentStorage } : {}),
-  }
+  const originalStudyStorage = await storeOriginalStudy(input.job)
   const refreshedJob = await prisma.processingJob.findUnique({ where: { id: input.job.id }, select: { patientId: true } })
   const matchedPatient = refreshedJob?.patientId ? null : input.dicomMetadata.patientId?.trim()
     ? await prisma.patient.findFirst({ where: { clientId: input.job.clientId, patientIdentifier: { equals: input.dicomMetadata.patientId.trim(), mode: 'insensitive' } }, select: { id: true, clinicalHistory: true } })
@@ -5735,8 +5706,8 @@ async function queueTeleradiologyOnlyJob(input: {
     studyUid,
     modality,
     status: 'PROCESSING' as const,
-    aiResponse: { skipped: true, reason: input.reason, upstreamStatus: input.upstreamResults ? summarizeUpstream(input.upstreamResults) : undefined, storage: storagePayload },
-    reportJson: { serviceType: input.serviceType, uploadName: input.job.uploadName, dicomMetadata: input.dicomMetadata, teleradiologyProvider: providerCode, storage: storagePayload },
+    aiResponse: { skipped: true, reason: input.reason, upstreamStatus: input.upstreamResults ? summarizeUpstream(input.upstreamResults) : undefined, storage: { originalStudy: originalStudyStorage } },
+    reportJson: { serviceType: input.serviceType, uploadName: input.job.uploadName, dicomMetadata: input.dicomMetadata, teleradiologyProvider: providerCode, storage: { originalStudy: originalStudyStorage } },
   }
   const study = await prisma.study.upsert({
     where: { studyUid },
@@ -5767,7 +5738,7 @@ async function queueTeleradiologyOnlyJob(input: {
           dicomMetadata: input.dicomMetadata,
           processingJob: { id: input.job.id, workflowType, clinicalStatus: outsourceTeleradiology || activeRadiologistCount ? 'PENDING' : 'FAILED', imageCount: billableUnits },
           workflow: { providerCode, aiReportIncluded: false, outsourceTeleradiology, activeRadiologistCount, outputFormat: reportSetting?.dicomReturnFormat ?? 'DICOM_ENCAPSULATED_PDF' },
-          storage: storagePayload,
+          storage: { originalStudy: originalStudyStorage },
           upstreamStatus: input.upstreamResults ? summarizeUpstream(input.upstreamResults) : [],
           teleradiologyFallbackReason: input.reason,
         },
@@ -5777,7 +5748,7 @@ async function queueTeleradiologyOnlyJob(input: {
           dicomMetadata: input.dicomMetadata,
           generatedAt: reportGeneratedAt.toISOString(),
           enabledSections: getEnabledReportSections(reportSetting),
-          storage: storagePayload,
+          storage: { originalStudy: originalStudyStorage },
           teleradiologyFallbackReason: input.reason,
         },
       } satisfies Prisma.ReportReviewUncheckedCreateInput
@@ -5802,7 +5773,7 @@ async function queueTeleradiologyOnlyJob(input: {
           aiReportIncluded: false,
           reason: input.reason,
           reportId: effectiveReportId,
-          storage: storagePayload,
+          storage: { originalStudy: originalStudyStorage },
           upstreamStatus: input.upstreamResults ? summarizeUpstream(input.upstreamResults) : [],
         },
       },
@@ -5821,7 +5792,7 @@ async function queueTeleradiologyOnlyJob(input: {
           aiReportIncluded: false,
           reason: input.reason,
           reportId: effectiveReportId,
-          storage: storagePayload,
+          storage: { originalStudy: originalStudyStorage },
           upstreamStatus: input.upstreamResults ? summarizeUpstream(input.upstreamResults) : [],
         },
       },
@@ -5881,7 +5852,7 @@ async function queueTeleradiologyOnlyJob(input: {
           reason: input.reason,
           dicomMetadata: input.dicomMetadata,
           reportReviewId: review.id,
-          storage: storagePayload,
+          storage: { originalStudy: originalStudyStorage },
           upstreamStatus: input.upstreamResults ? summarizeUpstream(input.upstreamResults) : [],
         },
         completedAt: null,
@@ -5946,8 +5917,7 @@ async function queueTeleradiologyOnlyJob(input: {
       priority: input.job.priority,
       aiReportHtml: null,
       studyZipPath: input.job.uploadPath,
-      studyS3Url: storedStudyUrl(originalStudyStorage, input.job.uploadPath),
-      clinicalIndicationAttachmentS3Url: storedStudyUrl(clinicalAttachmentStorage),
+      studyS3Url: storedStudyUrl(originalStudyStorage),
       metadata: {
         client: {
           id: input.clientService.client.id,
@@ -5959,7 +5929,7 @@ async function queueTeleradiologyOnlyJob(input: {
         hospitalSlug: 'marengo',
         service: { name: input.serviceName, type: input.serviceType },
         priority: input.job.priority ?? 'REGULAR',
-        storage: storagePayload,
+        storage: { originalStudy: originalStudyStorage },
         patientName: input.dicomMetadata.patientName,
         patientAge: input.dicomMetadata.patientAge,
         patientSex: input.dicomMetadata.patientSex,
@@ -6229,6 +6199,7 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
   if (job.status !== 'outbound_submission_failed') {
     throw new Error(`Only outbound_submission_failed jobs can be retried. Current status is ${job.status}.`)
   }
+  if (!fsSync.existsSync(job.uploadPath)) throw new Error(`Study ZIP is missing at ${job.uploadPath}`)
 
   const mapping = await prisma.providerJobMapping.findUnique({ where: { dectrocelJobId: job.id } })
   const report = mapping?.reportReviewId
@@ -6244,20 +6215,11 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
     })
   if (!report) throw new Error(`No report review is linked to processing job ${job.id}`)
 
-  const existingStorage = getPreviousOriginalStudyStorage(job.upstreamStatus)
+  const originalStudyStorage = getPreviousOriginalStudyStorage(job.upstreamStatus)
     ?? getOriginalStudyStorage(report.aiReportJson)
     ?? getOriginalStudyStorage(report.editedReportJson)
     ?? getOriginalStudyStorage(mapping?.metadata)
-    ?? originalStudyStorageFromArchivePath(job.bridgeStudy?.archivePath ?? job.uploadPath)
-  let originalStudyStorage: StoredReportReference | null = existingStorage
-  let studyS3Url = storedStudyUrl(originalStudyStorage, job.bridgeStudy?.archivePath ?? job.uploadPath)
-  if (!studyS3Url && fsSync.existsSync(job.uploadPath)) {
-    originalStudyStorage = await storeOriginalStudy(job)
-    studyS3Url = storedStudyUrl(originalStudyStorage, job.bridgeStudy?.archivePath ?? job.uploadPath)
-  }
-  if (!studyS3Url && !fsSync.existsSync(job.uploadPath)) {
-    throw new Error(`Study S3 URL is not mapped in DB and study ZIP is missing at ${job.uploadPath}`)
-  }
+  const studyS3Url = storedStudyUrl(originalStudyStorage, job.bridgeStudy?.archivePath)
 
   const serviceName = serviceNameForType(job.serviceType)
   const clientService = await prisma.clientService.findFirstOrThrow({
@@ -6284,21 +6246,6 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
     mimeType: attachment.mimeType,
     sizeBytes: String(attachment.sizeBytes),
   }))
-  const existingAttachmentStorage = getPreviousStorageEntry(job.upstreamStatus, 'clinicalIndicationAttachment')
-    ?? getStorageEntry(report.aiReportJson, 'clinicalIndicationAttachment')
-    ?? getStorageEntry(report.editedReportJson, 'clinicalIndicationAttachment')
-    ?? getStorageEntry(mapping?.metadata, 'clinicalIndicationAttachment')
-  let clinicalAttachmentStorage: StoredReportReference | null = existingAttachmentStorage
-  let clinicalAttachmentS3Url = storedStudyUrl(clinicalAttachmentStorage)
-  if (!clinicalAttachmentS3Url && clinicalIndicationAttachments?.length) {
-    clinicalAttachmentStorage = await storeClinicalIndicationAttachments(job.id, clinicalIndicationAttachments)
-    clinicalAttachmentS3Url = storedStudyUrl(clinicalAttachmentStorage)
-  }
-  const retryStorage = {
-    ...(originalStudyStorage ? { originalStudy: originalStudyStorage } : {}),
-    ...(clinicalAttachmentStorage ? { clinicalIndicationAttachment: clinicalAttachmentStorage } : {}),
-  }
-  const hasRetryStorage = Boolean(originalStudyStorage || clinicalAttachmentStorage)
   const aiReportHtml = getReportHtml(report)
   await prisma.processingJob.update({
     where: { id: job.id, status: 'outbound_submission_failed' },
@@ -6307,14 +6254,13 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
       clinicalStatus: 'PENDING',
       error: null,
       providerJobId: null,
-      upstreamStatus: toPrismaJsonObject({
+      upstreamStatus: {
         ...upstream,
         state: 'retrying_outbound_submission',
         providerCode,
         reportReviewId: report.id,
         previousError: job.error,
-        ...(hasRetryStorage ? { storage: retryStorage } : {}),
-      }),
+      },
     },
   })
   await prisma.reportReview.update({ where: { id: report.id }, data: { status: 'PENDING' } })
@@ -6341,7 +6287,6 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
     aiReportHtml,
     studyZipPath: job.uploadPath,
     studyS3Url,
-    clinicalIndicationAttachmentS3Url: clinicalAttachmentS3Url,
     metadata: {
       client: {
         id: clientService.client.id,
@@ -6353,7 +6298,7 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
       hospitalSlug: 'marengo',
       service: { name: serviceName, type: job.serviceType },
       priority: job.priority ?? 'REGULAR',
-      ...(hasRetryStorage ? { storage: retryStorage } : {}),
+      ...(originalStudyStorage ? { storage: { originalStudy: originalStudyStorage } } : {}),
       patientName: dicomMetadata.patientName ?? report.patientName,
       patientAge: dicomMetadata.patientAge,
       patientSex: dicomMetadata.patientSex,
@@ -6399,48 +6344,37 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
   const outboundUrl = getRenewistOutboundSubmissionUrl(provider.studySubmissionEndpoint, provider.apiBaseUrl)
   const metadata = input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata) ? input.metadata as Record<string, unknown> : {}
   const explicitStorage = getOriginalStudyStorage(metadata)
-  const explicitAttachmentStorage = getStorageEntry(metadata, 'clinicalIndicationAttachment')
   const directS3Url = input.studyS3Url?.trim() || storedStudyUrl(explicitStorage)
-  const directAttachmentS3Url = input.clinicalIndicationAttachmentS3Url?.trim() || storedStudyUrl(explicitAttachmentStorage)
-  const hasAttachmentFiles = Array.isArray(metadata.clinicalIndicationAttachments) && metadata.clinicalIndicationAttachments.some((item) => item && typeof item === 'object' && typeof (item as Record<string, unknown>).filePath === 'string' && String((item as Record<string, unknown>).filePath).trim())
-  const dbJob = !directS3Url || !explicitStorage || (hasAttachmentFiles && !directAttachmentS3Url)
+  const dbJob = !directS3Url || !explicitStorage
     ? await prisma.processingJob.findUnique({
         where: { id: input.processingJobId },
-        select: { upstreamStatus: true, uploadPath: true, bridgeStudy: { select: { archivePath: true } } },
+        select: { upstreamStatus: true, bridgeStudy: { select: { archivePath: true } } },
       })
     : null
-  const resolvedStorage = explicitStorage
-    ?? getPreviousOriginalStudyStorage(dbJob?.upstreamStatus)
-    ?? originalStudyStorageFromArchivePath(dbJob?.bridgeStudy?.archivePath ?? dbJob?.uploadPath)
-  const resolvedAttachmentStorage = explicitAttachmentStorage
-    ?? getPreviousStorageEntry(dbJob?.upstreamStatus, 'clinicalIndicationAttachment')
-  const storageObject = metadata.storage && typeof metadata.storage === 'object' && !Array.isArray(metadata.storage)
-    ? {
-        ...(metadata.storage as Record<string, unknown>),
-        ...(resolvedStorage && !(metadata.storage as Record<string, unknown>).originalStudy ? { originalStudy: resolvedStorage } : {}),
-        ...(resolvedAttachmentStorage && !(metadata.storage as Record<string, unknown>).clinicalIndicationAttachment ? { clinicalIndicationAttachment: resolvedAttachmentStorage } : {}),
-      }
-    : (resolvedStorage || resolvedAttachmentStorage)
-      ? {
-          ...(resolvedStorage ? { originalStudy: resolvedStorage } : {}),
-          ...(resolvedAttachmentStorage ? { clinicalIndicationAttachment: resolvedAttachmentStorage } : {}),
-        }
-      : null
-  const storageMetadata = storageObject as Prisma.InputJsonValue | null
-  const studyS3Url = directS3Url ?? storedStudyUrl(resolvedStorage, dbJob?.bridgeStudy?.archivePath ?? dbJob?.uploadPath)
-  const clinicalIndicationAttachmentS3Url = directAttachmentS3Url ?? storedStudyUrl(resolvedAttachmentStorage)
+  const resolvedStorage = explicitStorage ?? getPreviousOriginalStudyStorage(dbJob?.upstreamStatus)
+  const storageMetadata = (metadata.storage && typeof metadata.storage === 'object' && !Array.isArray(metadata.storage)
+    ? metadata.storage
+    : resolvedStorage
+      ? { originalStudy: resolvedStorage }
+      : null) as Prisma.InputJsonValue | null
+  const studyS3Url = directS3Url ?? storedStudyUrl(resolvedStorage, dbJob?.bridgeStudy?.archivePath)
   const dicomMetadata = metadata.dicomMetadata && typeof metadata.dicomMetadata === 'object' && !Array.isArray(metadata.dicomMetadata)
     ? metadata.dicomMetadata as Record<string, string | null | undefined>
     : {}
+  const normalizedStudy = input.studyZipPath ? await prepareRenewistStudyZip(input.studyZipPath, {
+    ...dicomMetadata,
+    patientId: String(input.patientId ?? dicomMetadata.patientId ?? ''),
+    studyInstanceUid: String(input.studyInstanceUid ?? dicomMetadata.studyInstanceUid ?? ''),
+    modality: String(input.modality ?? dicomMetadata.modality ?? ''),
+  }) : null
   const jobCenter = await prisma.processingJob.findUniqueOrThrow({
     where: { id: input.processingJobId }, select: { client: { select: { location: true } } },
   })
-  const submissionInput: ProviderStudySubmission = {
+  const submissionInput = {
     ...input,
     location: jobCenter.client.location,
-    studyZipPath: undefined,
-    studyS3Url,
-    clinicalIndicationAttachmentS3Url,
+    ...(normalizedStudy ? { studyZipPath: normalizedStudy.zipPath } : {}),
+    ...(studyS3Url ? { studyS3Url } : {}),
   }
   const requestHash = crypto.createHash('sha256').update(JSON.stringify(submissionInput)).digest('hex')
   await prisma.providerApiRequest.create({
@@ -6459,8 +6393,9 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
         workflowType: input.workflowType,
         providerCode: input.providerCode,
         outboundUrl,
+        normalizedStudyZipPath: normalizedStudy?.zipPath ?? null,
+        normalizedStudyFileCount: normalizedStudy?.fileCount ?? null,
         studyS3Url: studyS3Url ?? null,
-        clinicalIndicationAttachmentS3Url: clinicalIndicationAttachmentS3Url ?? null,
         storage: storageMetadata,
         preparedSubmission: redactExchange(submissionInput) as Prisma.InputJsonValue,
       },
@@ -6480,8 +6415,9 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
         workflowType: input.workflowType,
         outboundRequestId: requestId,
         outboundUrl,
+        normalizedStudyZipPath: normalizedStudy?.zipPath ?? null,
+        normalizedStudyFileCount: normalizedStudy?.fileCount ?? null,
         studyS3Url: studyS3Url ?? null,
-        clinicalIndicationAttachmentS3Url: clinicalIndicationAttachmentS3Url ?? null,
         storage: storageMetadata,
       },
     },
@@ -6499,8 +6435,9 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
         workflowType: input.workflowType,
         outboundRequestId: requestId,
         outboundUrl,
+        normalizedStudyZipPath: normalizedStudy?.zipPath ?? null,
+        normalizedStudyFileCount: normalizedStudy?.fileCount ?? null,
         studyS3Url: studyS3Url ?? null,
-        clinicalIndicationAttachmentS3Url: clinicalIndicationAttachmentS3Url ?? null,
         storage: storageMetadata,
       },
     },
@@ -6508,12 +6445,6 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
   let providerAccepted = false
   try {
     await assertProcessingActive(input.processingJobId)
-    if (!studyS3Url) {
-      throw new Error('Study S3 URL is not mapped in DB for Renewist outbound submission')
-    }
-    if (hasAttachmentFiles && !clinicalIndicationAttachmentS3Url) {
-      throw new Error('Clinical indication attachment S3 URL is not mapped in DB for Renewist outbound submission')
-    }
     const control = beginProcessing(input.processingJobId)
     const result = await adapter.submitStudy({ ...submissionInput, signal: control.signal }).finally(control.finish)
     await assertProcessingActive(input.processingJobId)
@@ -6602,6 +6533,7 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
     ])
     providerAccepted = true
     // The original ZIP is kept for retries and QuickView; studyArchive.service removes it once S3 has held it for the retention window.
+    if (normalizedStudy?.zipPath && normalizedStudy.zipPath !== input.studyZipPath) await deleteLocalUploadFile(normalizedStudy.zipPath)
     const acceptedJob = await prisma.processingJob.findUnique({ where: { id: input.processingJobId }, select: { clientId: true } })
     if (acceptedJob) {
       await enqueueStudyStatusNotification(prisma, {
@@ -7487,15 +7419,15 @@ function getSignedReportEntry(signedFiles: Record<string, unknown>, format: 'pdf
   })
 }
 
-function getStorageEntry(value: unknown, field: 'originalStudy' | 'clinicalIndicationAttachment'): StoredReportReference | null {
+function getOriginalStudyStorage(value: unknown): StoredReportReference | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const record = value as Record<string, unknown>
   const storageContainer = record.storage && typeof record.storage === 'object' && !Array.isArray(record.storage)
     ? record.storage as Record<string, unknown>
     : record
-  const entry = storageContainer[field]
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null
-  const storage = entry as Record<string, unknown>
+  const originalStudy = storageContainer.originalStudy
+  if (!originalStudy || typeof originalStudy !== 'object' || Array.isArray(originalStudy)) return null
+  const storage = originalStudy as Record<string, unknown>
   const bucket = storage.bucket
   const key = storage.key
   if (typeof bucket !== 'string' || typeof key !== 'string' || !bucket || !key) return null
@@ -7507,29 +7439,12 @@ function getStorageEntry(value: unknown, field: 'originalStudy' | 'clinicalIndic
   }
 }
 
-function getPreviousStorageEntry(value: unknown, field: 'originalStudy' | 'clinicalIndicationAttachment'): StoredReportReference | null {
-  const direct = getStorageEntry(value, field)
+function getPreviousOriginalStudyStorage(value: unknown): StoredReportReference | null {
+  const direct = getOriginalStudyStorage(value)
   if (direct) return direct
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   const previous = (value as Record<string, unknown>).previousStatus
-  return previous ? getPreviousStorageEntry(previous, field) : null
-}
-
-function extractStorageContainer(value: unknown): Record<string, unknown> | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
-  const record = value as Record<string, unknown>
-  if (record.storage && typeof record.storage === 'object' && !Array.isArray(record.storage)) {
-    return record.storage as Record<string, unknown>
-  }
-  return record.previousStatus ? extractStorageContainer(record.previousStatus) : null
-}
-
-function getOriginalStudyStorage(value: unknown): StoredReportReference | null {
-  return getStorageEntry(value, 'originalStudy')
-}
-
-function getPreviousOriginalStudyStorage(value: unknown): StoredReportReference | null {
-  return getPreviousStorageEntry(value, 'originalStudy')
+  return previous ? getPreviousOriginalStudyStorage(previous) : null
 }
 
 function storedStudyUrl(storage: StoredReportReference | null | undefined, archivePath?: string | null): string | null {
@@ -7541,12 +7456,6 @@ function storedStudyUrl(storage: StoredReportReference | null | undefined, archi
   return null
 }
 
-function originalStudyStorageFromArchivePath(archivePath: string | null | undefined): StoredReportReference | null {
-  const ref = studyObjectReference(null, archivePath)
-  if (!ref) return null
-  return { bucket: ref.bucket, key: ref.key, url: archivePath!.trim() }
-}
-
 function resolveOwnedReportFile(candidate: unknown, format: 'pdf' | 'docx') {
   if (typeof candidate !== 'string' || !candidate.toLowerCase().endsWith(`.${format}`)) return ''
   try {
@@ -7555,6 +7464,18 @@ function resolveOwnedReportFile(candidate: unknown, format: 'pdf' | 'docx') {
     return isPathInside(realUploadsRoot, realCandidate) && fsSync.statSync(realCandidate).isFile() ? realCandidate : ''
   } catch {
     return ''
+  }
+}
+
+async function deleteLocalUploadFile(candidate: unknown) {
+  if (typeof candidate !== 'string' || !candidate.trim()) return
+  try {
+    const realUploadsRoot = fsSync.realpathSync(uploadsPath)
+    const realCandidate = fsSync.realpathSync(path.resolve(candidate))
+    if (!isPathInside(realUploadsRoot, realCandidate) || !fsSync.statSync(realCandidate).isFile()) return
+    await fs.rm(realCandidate, { force: true })
+  } catch (error) {
+    console.warn(`Unable to remove local upload file ${candidate}:`, error instanceof Error ? error.message : error)
   }
 }
 

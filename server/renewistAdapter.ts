@@ -1,8 +1,12 @@
 import crypto from 'node:crypto'
+import fsSync from 'node:fs'
+import fs from 'node:fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import FormData from 'form-data'
+import yazl from 'yazl'
 import type { TeleradiologyProviderAdapter, ProviderReport, ProviderStudySubmission } from './providerAdapters'
 import { ProviderSubmissionError } from './providerAdapters'
 
@@ -22,17 +26,12 @@ export class RenewistAdapter implements TeleradiologyProviderAdapter {
     if (!baseUrl || !apiKey) {
       throw new Error('Renewist outbound API is not configured. Set the Renewist-issued RENEWIST_OUTBOUND_API_KEY; the inbound RENEWIST_API_KEY cannot be used for study uploads')
     }
-    const metadata = input.metadata ?? {}
-    const studyS3Url = firstString(input.studyS3Url, getStudyS3UrlFromMetadata(metadata))
-    if (!studyS3Url) throw new Error('Study S3 URL is required for Renewist outbound submission')
-    const clinicalIndicationAttachments = normalizeAttachmentFiles(metadata.clinicalIndicationAttachments ?? metadata.supportingFiles)
-    const clinicalAttachmentS3Url = firstString(input.clinicalIndicationAttachmentS3Url, getClinicalAttachmentS3UrlFromMetadata(metadata))
-    if (clinicalIndicationAttachments.length && !clinicalAttachmentS3Url) {
-      throw new Error('Clinical indication attachment S3 URL is required for Renewist outbound submission')
-    }
+    if (!input.studyZipPath) throw new Error('Study ZIP is required for Renewist outbound submission')
     const url = explicitUrl ?? new URL(submitPath, baseUrl).toString()
     const requestId = crypto.randomUUID()
     const timestamp = String(Math.floor(Date.now() / 1000))
+    const metadata = input.metadata ?? {}
+    const studyS3Url = firstString(input.studyS3Url, getStudyS3UrlFromMetadata(metadata))
     const dicomMetadata = metadata.dicomMetadata && typeof metadata.dicomMetadata === 'object' ? metadata.dicomMetadata as Record<string, unknown> : {}
     const hospitalSlug = 'marengo'
     const patientId = firstString(input.patientId, dicomMetadata.patientId, metadata.patientId, input.dectrocelJobId)
@@ -42,6 +41,7 @@ export class RenewistAdapter implements TeleradiologyProviderAdapter {
     const referringDoctor = firstString(metadata.referringDoctor, metadata.referringPhysician, dicomMetadata.referringDoctor, dicomMetadata.referringPhysician)
     const modality = firstString(input.modality, dicomMetadata.modality, normalizeRenewistFallbackModality(metadata.service, input.modality))
     const clinicalHistory = firstString(metadata.clinicalHistory, metadata.clinicalIndication, dicomMetadata.clinicalHistory)
+    const clinicalIndicationAttachments = normalizeAttachmentFiles(metadata.clinicalIndicationAttachments ?? metadata.supportingFiles)
     const form = new FormData()
     form.append('job_id', input.dectrocelJobId)
     form.append('hospital_slug', hospitalSlug)
@@ -58,9 +58,15 @@ export class RenewistAdapter implements TeleradiologyProviderAdapter {
     form.append('clinical_history', clinicalHistory)
     form.append('study_date', formatRenewistStudyDate(metadata.studyDate ?? dicomMetadata.studyDate))
     form.append('urgent', String(firstString(input.priority, metadata.priority).toUpperCase() === 'URGENT'))
-    form.append('study', studyS3Url)
-    if (clinicalAttachmentS3Url) {
-      form.append('clinical_indication_attachment', clinicalAttachmentS3Url)
+    if (studyS3Url) {
+      form.append('s3_url', studyS3Url)
+    }
+    form.append('study', fsSync.createReadStream(input.studyZipPath), { filename: path.basename(input.studyZipPath), contentType: 'application/zip' })
+    const clinicalAttachmentZipPath = clinicalIndicationAttachments.length
+      ? await zipClinicalIndicationAttachments(clinicalIndicationAttachments, input.studyZipPath, input.dectrocelJobId)
+      : null
+    if (clinicalAttachmentZipPath) {
+      form.append('clinical_indication_attachment', fsSync.createReadStream(clinicalAttachmentZipPath), { filename: path.basename(clinicalAttachmentZipPath), contentType: 'application/zip' })
     }
     const headers: Record<string, string> = {
       ...form.getHeaders(),
@@ -74,14 +80,20 @@ export class RenewistAdapter implements TeleradiologyProviderAdapter {
       headers['x-renewist-signature'] = crypto.createHmac('sha256', hmacSecret).update(`${timestamp}.${requestId}.${input.dectrocelJobId}`).digest('hex')
     }
     const timeoutMs = Number(process.env.RENEWIST_OUTBOUND_TIMEOUT_MS ?? this.config.timeoutMs ?? 1800000)
-    const response = await postMultipartStream(url, form, headers, timeoutMs, input.signal)
-    const responseBody = parseResponseBody(response.body)
-    if (response.statusCode < 200 || response.statusCode >= 300) throw new ProviderSubmissionError(response.statusCode, responseBody)
-    return {
-      providerJobId: String(responseBody.renewist_job_id ?? responseBody.provider_job_id ?? responseBody.study_id ?? responseBody.scan_id ?? responseBody.job_id ?? input.dectrocelJobId),
-      providerStatus: String(responseBody.provider_status ?? responseBody.status ?? 'SUBMITTED_TO_TELERADIOLOGY'),
-      raw: responseBody,
-      httpStatus: response.statusCode,
+    try {
+      const response = await postMultipartStream(url, form, headers, timeoutMs, input.signal)
+      const responseBody = parseResponseBody(response.body)
+      if (response.statusCode < 200 || response.statusCode >= 300) throw new ProviderSubmissionError(response.statusCode, responseBody)
+      return {
+        providerJobId: String(responseBody.renewist_job_id ?? responseBody.provider_job_id ?? responseBody.study_id ?? responseBody.scan_id ?? responseBody.job_id ?? input.dectrocelJobId),
+        providerStatus: String(responseBody.provider_status ?? responseBody.status ?? 'SUBMITTED_TO_TELERADIOLOGY'),
+        raw: responseBody,
+        httpStatus: response.statusCode,
+      }
+    } finally {
+      if (clinicalAttachmentZipPath) {
+        await fs.rm(clinicalAttachmentZipPath, { force: true }).catch(() => undefined)
+      }
     }
   }
 
@@ -217,29 +229,19 @@ function formatRenewistStudyDate(value: unknown) {
   return new Date().toISOString().slice(0, 10)
 }
 
-function getStoredObjectUrlFromMetadata(metadata: Record<string, unknown>, field: 'originalStudy' | 'clinicalIndicationAttachment') {
+function getStudyS3UrlFromMetadata(metadata: Record<string, unknown>) {
   const storage = metadata.storage
   if (storage && typeof storage === 'object' && !Array.isArray(storage)) {
-    const entry = (storage as Record<string, unknown>)[field]
-    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-      const record = entry as Record<string, unknown>
+    const originalStudy = (storage as Record<string, unknown>).originalStudy
+    if (originalStudy && typeof originalStudy === 'object' && !Array.isArray(originalStudy)) {
+      const record = originalStudy as Record<string, unknown>
       if (typeof record.url === 'string' && record.url.trim()) return record.url.trim()
       if (typeof record.bucket === 'string' && record.bucket.trim() && typeof record.key === 'string' && record.key.trim()) {
         return `s3://${record.bucket.trim()}/${record.key.trim()}`
       }
     }
   }
-  return ''
-}
-
-function getStudyS3UrlFromMetadata(metadata: Record<string, unknown>) {
-  return getStoredObjectUrlFromMetadata(metadata, 'originalStudy')
-    || (typeof metadata.studyS3Url === 'string' ? metadata.studyS3Url.trim() : '')
-}
-
-function getClinicalAttachmentS3UrlFromMetadata(metadata: Record<string, unknown>) {
-  return getStoredObjectUrlFromMetadata(metadata, 'clinicalIndicationAttachment')
-    || (typeof metadata.clinicalIndicationAttachmentS3Url === 'string' ? metadata.clinicalIndicationAttachmentS3Url.trim() : '')
+  return typeof metadata.studyS3Url === 'string' ? metadata.studyS3Url.trim() : ''
 }
 
 function firstString(...values: unknown[]) {
@@ -283,6 +285,50 @@ function normalizeAttachmentFiles(value: unknown): RenewistAttachmentFile[] {
         : path.basename(filePath)
     return [{ filePath, originalName }]
   })
+}
+
+async function zipClinicalIndicationAttachments(files: RenewistAttachmentFile[], studyZipPath: string, jobId: string) {
+  const existingFiles: RenewistAttachmentFile[] = []
+  for (const file of files) {
+    const stat = await fs.stat(file.filePath).catch(() => null)
+    if (stat?.isFile()) existingFiles.push(file)
+  }
+  if (!existingFiles.length) return null
+
+  const zipPath = path.join(path.dirname(studyZipPath), `clinical-indication-${safeFileStem(jobId)}.zip`)
+  const zip = new yazl.ZipFile()
+  const outputDone = pipeline(zip.outputStream, fsSync.createWriteStream(zipPath))
+  const usedNames = new Set<string>()
+  for (const file of existingFiles) {
+    zip.addFile(file.filePath, uniqueZipEntryName(safeZipEntryName(file.originalName ?? path.basename(file.filePath)), usedNames))
+  }
+  zip.end()
+  await outputDone
+  return zipPath
+}
+
+function safeZipEntryName(value: string) {
+  return (value || 'attachment')
+    .replace(/[/\\:*?"<>|]+/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180) || 'attachment'
+}
+
+function safeFileStem(value: string) {
+  return value.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 80) || crypto.randomUUID()
+}
+
+function uniqueZipEntryName(entryName: string, usedNames: Set<string>) {
+  const parsed = path.parse(entryName)
+  let candidate = entryName
+  let counter = 1
+  while (usedNames.has(candidate.toLowerCase())) {
+    candidate = `${parsed.name}-${counter}${parsed.ext}`
+    counter += 1
+  }
+  usedNames.add(candidate.toLowerCase())
+  return candidate
 }
 
 function timingSafeEqual(left: string, right: string) {

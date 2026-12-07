@@ -1,11 +1,7 @@
-import crypto from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
-import { pipeline } from 'node:stream/promises'
 import { fileURLToPath } from 'node:url'
-import yazl from 'yazl'
 import { storeObject, type StoredObject } from '../reportStorage'
 import { studyStorageKind } from '../lib/studyStorage'
 import { nonOverlapping } from '../runtime/tasks'
@@ -78,60 +74,6 @@ export async function storeOriginalStudy(job: ArchiveJob, now = new Date()): Pro
     await queries.markArchiveUploadFailed(job.id, errorMessage(error), nextUploadAttemptAt(job.archiveUploadAttempts + 1, now))
       .catch((markError) => console.error(`Unable to queue S3 upload retry for study ${job.id}:`, errorMessage(markError)))
     return null
-  }
-}
-
-export async function storeClinicalIndicationAttachments(
-  jobId: string,
-  files: Array<{ filePath: string; originalName?: string | null }>,
-): Promise<StoredObject | null> {
-  const existingFiles: Array<{ filePath: string; originalName: string }> = []
-  for (const file of files) {
-    if (!file.filePath?.trim()) continue
-    const stat = await fsp.stat(file.filePath).catch(() => null)
-    if (stat?.isFile()) {
-      existingFiles.push({ filePath: file.filePath, originalName: file.originalName?.trim() || path.basename(file.filePath) })
-    }
-  }
-  if (!existingFiles.length) return null
-
-  const stem = jobId.replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 80) || crypto.randomUUID()
-  const zipFileName = `clinical-indication-${stem}.zip`
-  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'clinical-indications-'))
-  const zipPath = path.join(tempDir, zipFileName)
-  try {
-    const zip = new yazl.ZipFile()
-    const outputDone = pipeline(zip.outputStream, fs.createWriteStream(zipPath))
-    const usedNames = new Set<string>()
-    for (const file of existingFiles) {
-      const sanitized = (file.originalName || 'attachment').replace(/[/\\:*?"<>|]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 180) || 'attachment'
-      const parsed = path.parse(sanitized)
-      let candidate = sanitized
-      let counter = 1
-      while (usedNames.has(candidate.toLowerCase())) {
-        candidate = `${parsed.name}-${counter}${parsed.ext}`
-        counter += 1
-      }
-      usedNames.add(candidate.toLowerCase())
-      zip.addFile(file.filePath, candidate)
-    }
-    zip.end()
-    await outputDone
-
-    const stored = await storeObject({
-      kind: 'clinical-indications',
-      keyParts: ['studies', jobId, zipFileName],
-      body: fs.createReadStream(zipPath),
-      contentType: 'application/zip',
-      abortSignal: AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
-    })
-    if (stored) await queries.markClinicalAttachmentsStored(jobId, storedReference(stored))
-    return stored
-  } catch (error) {
-    console.warn(`Unable to upload clinical indication attachments for study ${jobId} to S3:`, errorMessage(error))
-    return null
-  } finally {
-    await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined)
   }
 }
 

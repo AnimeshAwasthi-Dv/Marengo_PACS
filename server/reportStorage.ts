@@ -24,7 +24,6 @@ function getS3Config(kind: StorageKind) {
   const bucket = process.env[bucketVariables[kind]]
     || ((kind === 'ai-reports' || kind === 'final-reports' || kind === 'provider-reports') ? process.env.S3_REPORT_BUCKET : undefined)
     || ((kind === 'original-studies' || kind === 'cleaned-dicoms' || kind === 'provider-reports') ? process.env.S3_CT_STUDIES_BUCKET : undefined)
-    || (kind === 'clinical-indications' ? (process.env.S3_ORIGINAL_STUDIES_BUCKET || process.env.S3_CT_STUDIES_BUCKET) : undefined)
   const accessKeyId = process.env.S3_ACCESS_KEY_ID || process.env.AWS_ACCESS_KEY_ID
   const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY || process.env.AWS_SECRET_ACCESS_KEY
   if (!bucket || !accessKeyId || !secretAccessKey) return null

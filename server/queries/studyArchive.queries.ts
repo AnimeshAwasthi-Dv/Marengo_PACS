@@ -52,18 +52,6 @@ export async function markArchiveStored(jobId: string, stored: { bucket: string;
     WHERE "id" = ${jobId}`
 }
 
-export async function markClinicalAttachmentsStored(jobId: string, stored: { bucket: string; key: string; url: string }) {
-  await prisma.$executeRaw`
-    UPDATE "processing_jobs"
-    SET "upstreamStatus" = jsonb_set(
-          COALESCE("upstreamStatus", '{}'::jsonb),
-          '{storage}',
-          COALESCE("upstreamStatus"->'storage', '{}'::jsonb) || jsonb_build_object('clinicalIndicationAttachment', ${JSON.stringify(stored)}::jsonb)
-        ),
-        "updatedAt" = NOW()
-    WHERE "id" = ${jobId}`
-}
-
 export function markArchiveUploadFailed(jobId: string, error: string, nextAttemptAt: Date) {
   return prisma.processingJob.update({
     where: { id: jobId },
