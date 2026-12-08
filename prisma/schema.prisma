@@ -320,6 +320,7 @@ model NotificationOutbox {
   processedAt    DateTime?
 
   @@index([status, nextAttemptAt])
+  @@index([eventType, aggregateId])
   @@map("notification_outbox")
 }
 
