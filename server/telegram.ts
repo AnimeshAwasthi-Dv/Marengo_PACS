@@ -19,6 +19,13 @@ export async function telegramCenterIds(config: ReturnType<typeof telegramConfig
 export async function enqueueTelegramStudy(db: Pick<Prisma.TransactionClient, 'notificationOutbox' | 'client'>, job: { id: string; clientId: string; serviceType: string; priority: string | null; demoMode: boolean }, modality?: string, config = telegramConfig(), description?: string | null, eventType = TELEGRAM_EVENT, eventKey = job.id) {
   if (eventType === TELEGRAM_EVENT && job.priority?.toUpperCase() === 'URGENT') await enqueueTelegramStudy(db, job, modality, telegramUrgentConfig(), description, TELEGRAM_URGENT_EVENT);
   if (!config.enabled || job.demoMode || (eventType === TELEGRAM_URGENT_EVENT && job.priority?.toUpperCase() !== 'URGENT')) return;
+
+  // Only send urgent Telegram notification once per study — ignore subsequent priority toggles.
+  if (eventType === TELEGRAM_URGENT_EVENT) {
+    const existing = await db.notificationOutbox.findFirst({ where: { eventType: TELEGRAM_URGENT_EVENT, aggregateId: job.id } });
+    if (existing) return;
+  }
+
   if (!(await telegramCenterIds(config, db)).includes(job.clientId)) return;
   const tatCategory = studyTatCategory(modality ?? job.serviceType, job.serviceType, description);
   const idempotencyKey = eventType === TELEGRAM_EVENT ? `telegram:processing:${job.id}` : `telegram:urgent:${eventKey}`;
