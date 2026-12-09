@@ -22,7 +22,10 @@ test('modality ordering, labels and nuclear/PET aliases share one counted queue'
 
 test('urgent queue rejects routine/demo/out-of-scope studies and uses its own idempotency key', async () => {
  const writes: any[] = [];
- const db: any = { notificationOutbox: { upsert: async (args: any) => { writes.push(args); } } };
+ const db: any = { notificationOutbox: {
+  upsert: async (args: any) => { writes.push(args); },
+  findFirst: async ({ where }: any) => writes.find(w => w.create.eventType === where.eventType && w.create.aggregateId === where.aggregateId) ?? null,
+ } };
  await enqueueTelegramStudy(db,{...job, priority:'REGULAR'},'CT',config,undefined,TELEGRAM_URGENT_EVENT);
  await enqueueTelegramStudy(db,{...job, demoMode:true},'CT',config,undefined,TELEGRAM_URGENT_EVENT);
  await enqueueTelegramStudy(db,{...job, clientId:'other'},'CT',config,undefined,TELEGRAM_URGENT_EVENT);
@@ -31,6 +34,9 @@ test('urgent queue rejects routine/demo/out-of-scope studies and uses its own id
  assert.equal(writes[0].where.idempotencyKey,'telegram:urgent:job:reported');
  assert.equal(writes[0].create.idempotencyKey,writes[0].where.idempotencyKey);
  assert.equal(writes[0].create.eventType,TELEGRAM_URGENT_EVENT);
+ // Only one urgent alert per study: a later toggle or update with another key queues nothing.
+ await enqueueTelegramStudy(db,job,'CT',config,undefined,TELEGRAM_URGENT_EVENT,'job:marked-urgent');
+ assert.equal(writes.length,1);
  await enqueueTelegramStudy(db,{...job,priority:'REGULAR'},'CT',config);
  assert.equal(writes[1].create.eventType,TELEGRAM_EVENT);
  assert.equal(writes[1].create.idempotencyKey,'telegram:processing:job');
