@@ -270,7 +270,9 @@ app.use(express.json({
     ;(req as typeof req & { rawBody?: Buffer }).rawBody = Buffer.from(buffer)
   },
 }))
-app.use(morgan(process.env.NODE_ENV === 'production' ? ':method :url :status :response-time ms' : 'dev', { skip: req => req.path === '/api/health' }))
+app.use(morgan(process.env.NODE_ENV === 'production' ? ':method :url :status :response-time ms' : 'dev', {
+  skip: req => req.path === '/api/health' || /^\/api\/(?:v1\/)?(?:integrations\/renewist|teleradiology\/dectrocel)\/studies\/s3-url\/?$/i.test(req.path),
+}))
 app.use('/api/client/study-sync', (_req, res, next) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate')
   res.setHeader('Pragma', 'no-cache')
@@ -5915,6 +5917,7 @@ async function queueTeleradiologyOnlyJob(input: {
       priority: input.job.priority,
       aiReportHtml: null,
       studyZipPath: input.job.uploadPath,
+      studyS3Url: storedStudyUrl(originalStudyStorage),
       metadata: {
         client: {
           id: input.clientService.client.id,
@@ -6212,6 +6215,12 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
     })
   if (!report) throw new Error(`No report review is linked to processing job ${job.id}`)
 
+  const originalStudyStorage = getPreviousOriginalStudyStorage(job.upstreamStatus)
+    ?? getOriginalStudyStorage(report.aiReportJson)
+    ?? getOriginalStudyStorage(report.editedReportJson)
+    ?? getOriginalStudyStorage(mapping?.metadata)
+  const studyS3Url = storedStudyUrl(originalStudyStorage, job.bridgeStudy?.archivePath)
+
   const serviceName = serviceNameForType(job.serviceType)
   const clientService = await prisma.clientService.findFirstOrThrow({
     where: { clientId: job.clientId, service: { name: serviceName }, status: 'ACTIVE' },
@@ -6277,6 +6286,7 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
     priority: job.priority,
     aiReportHtml,
     studyZipPath: job.uploadPath,
+    studyS3Url,
     metadata: {
       client: {
         id: clientService.client.id,
@@ -6288,6 +6298,7 @@ async function retryOutsourcedTeleradiologySubmission(processingJobId: string, a
       hospitalSlug: 'marengo',
       service: { name: serviceName, type: job.serviceType },
       priority: job.priority ?? 'REGULAR',
+      ...(originalStudyStorage ? { storage: { originalStudy: originalStudyStorage } } : {}),
       patientName: dicomMetadata.patientName ?? report.patientName,
       patientAge: dicomMetadata.patientAge,
       patientSex: dicomMetadata.patientSex,
@@ -6332,7 +6343,21 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
   })
   const outboundUrl = getRenewistOutboundSubmissionUrl(provider.studySubmissionEndpoint, provider.apiBaseUrl)
   const metadata = input.metadata && typeof input.metadata === 'object' && !Array.isArray(input.metadata) ? input.metadata as Record<string, unknown> : {}
-  const storageMetadata = metadata.storage && typeof metadata.storage === 'object' && !Array.isArray(metadata.storage) ? metadata.storage : null
+  const explicitStorage = getOriginalStudyStorage(metadata)
+  const directS3Url = input.studyS3Url?.trim() || storedStudyUrl(explicitStorage)
+  const dbJob = !directS3Url || !explicitStorage
+    ? await prisma.processingJob.findUnique({
+        where: { id: input.processingJobId },
+        select: { upstreamStatus: true, bridgeStudy: { select: { archivePath: true } } },
+      })
+    : null
+  const resolvedStorage = explicitStorage ?? getPreviousOriginalStudyStorage(dbJob?.upstreamStatus)
+  const storageMetadata = (metadata.storage && typeof metadata.storage === 'object' && !Array.isArray(metadata.storage)
+    ? metadata.storage
+    : resolvedStorage
+      ? { originalStudy: resolvedStorage }
+      : null) as Prisma.InputJsonValue | null
+  const studyS3Url = directS3Url ?? storedStudyUrl(resolvedStorage, dbJob?.bridgeStudy?.archivePath)
   const dicomMetadata = metadata.dicomMetadata && typeof metadata.dicomMetadata === 'object' && !Array.isArray(metadata.dicomMetadata)
     ? metadata.dicomMetadata as Record<string, string | null | undefined>
     : {}
@@ -6345,7 +6370,12 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
   const jobCenter = await prisma.processingJob.findUniqueOrThrow({
     where: { id: input.processingJobId }, select: { client: { select: { location: true } } },
   })
-  const submissionInput = { ...input, location: jobCenter.client.location, ...(normalizedStudy ? { studyZipPath: normalizedStudy.zipPath } : {}) }
+  const submissionInput = {
+    ...input,
+    location: jobCenter.client.location,
+    ...(normalizedStudy ? { studyZipPath: normalizedStudy.zipPath } : {}),
+    ...(studyS3Url ? { studyS3Url } : {}),
+  }
   const requestHash = crypto.createHash('sha256').update(JSON.stringify(submissionInput)).digest('hex')
   await prisma.providerApiRequest.create({
     data: {
@@ -6365,6 +6395,7 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
         outboundUrl,
         normalizedStudyZipPath: normalizedStudy?.zipPath ?? null,
         normalizedStudyFileCount: normalizedStudy?.fileCount ?? null,
+        studyS3Url: studyS3Url ?? null,
         storage: storageMetadata,
         preparedSubmission: redactExchange(submissionInput) as Prisma.InputJsonValue,
       },
@@ -6386,6 +6417,7 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
         outboundUrl,
         normalizedStudyZipPath: normalizedStudy?.zipPath ?? null,
         normalizedStudyFileCount: normalizedStudy?.fileCount ?? null,
+        studyS3Url: studyS3Url ?? null,
         storage: storageMetadata,
       },
     },
@@ -6405,6 +6437,7 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
         outboundUrl,
         normalizedStudyZipPath: normalizedStudy?.zipPath ?? null,
         normalizedStudyFileCount: normalizedStudy?.fileCount ?? null,
+        studyS3Url: studyS3Url ?? null,
         storage: storageMetadata,
       },
     },
@@ -6547,15 +6580,16 @@ async function submitOutsourcedTeleradiologyStudy(input: ProviderStudySubmission
           status: 'outbound_submission_failed',
           clinicalStatus: 'FAILED',
           error: message,
-          upstreamStatus: {
+          upstreamStatus: toPrismaJsonObject({
             state: 'outbound_submission_failed',
-            dicomMetadata: toPrismaJsonObject(dicomMetadata),
+            dicomMetadata,
             clinicalIndication: typeof metadata.clinicalIndication === 'string' ? metadata.clinicalIndication : undefined,
             providerCode: input.providerCode,
             reportReviewId: input.reportReviewId,
+            ...(storageMetadata ? { storage: storageMetadata } : {}),
             error: message,
             requestId,
-          },
+          }),
         },
       }),
       prisma.availableBridgeStudy.updateMany({
@@ -7403,6 +7437,23 @@ function getOriginalStudyStorage(value: unknown): StoredReportReference | null {
     url: typeof storage.url === 'string' ? storage.url : undefined,
     name: typeof storage.name === 'string' ? storage.name : undefined,
   }
+}
+
+function getPreviousOriginalStudyStorage(value: unknown): StoredReportReference | null {
+  const direct = getOriginalStudyStorage(value)
+  if (direct) return direct
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const previous = (value as Record<string, unknown>).previousStatus
+  return previous ? getPreviousOriginalStudyStorage(previous) : null
+}
+
+function storedStudyUrl(storage: StoredReportReference | null | undefined, archivePath?: string | null): string | null {
+  const explicitUrl = storage?.url?.trim()
+  if (explicitUrl) return explicitUrl
+  if (storage?.bucket && storage?.key) return `s3://${storage.bucket}/${storage.key}`
+  const trimmedArchivePath = archivePath?.trim()
+  if (trimmedArchivePath && /^(s3|https?):\/\//i.test(trimmedArchivePath)) return trimmedArchivePath
+  return null
 }
 
 function resolveOwnedReportFile(candidate: unknown, format: 'pdf' | 'docx') {
