@@ -27,7 +27,7 @@ test('Alert bot never falls back to the processing bot token or recipient', () =
   assert.equal(config.enabled, false);
   assert.equal(config.token, '');
   assert.equal(config.chatId, '');
-  assert(config.missing.includes('group chat ID'));
+  assert(config.missing.includes('chat ID'));
 });
 
 test('Alert scanning is scoped, excludes demos, and queues only once per unreported job', async () => {

@@ -10,7 +10,9 @@ test('Telegram requires an explicit group, center allowlist and public HTTPS URL
   assert.deepEqual(config.clientIds, ['center-a', 'center-b']);
   assert.equal(telegramConfig({}).enabled, false);
   for (const url of ['http://example.org', 'https://localhost', 'https://127.0.0.1', 'https://user:pass@example.org', 'https://example.org/?token=secret']) assert(telegramConfig({ ...valid, TELEGRAM_PORTAL_URL: url }).missing.includes('public HTTPS portal URL'));
-  assert(telegramConfig({ ...valid, TELEGRAM_CHAT_ID: '123456' }).missing.includes('group chat ID'));
+  // Groups (-…), direct chats (positive IDs) and @channel names are accepted; anything else is not.
+  for (const chatId of ['-100123456', '123456', '@marengo_alerts']) assert.deepEqual(telegramConfig({ ...valid, TELEGRAM_CHAT_ID: chatId }).missing, []);
+  for (const chatId of ['', 'https://t.me/+invite', '12ab', '@abc']) assert(telegramConfig({ ...valid, TELEGRAM_CHAT_ID: chatId }).missing.includes('chat ID'));
 });
 
 test('TAT normalization preserves unknown targets and independent urgent targets', () => {

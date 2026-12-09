@@ -50,7 +50,7 @@ test('operational group configurations remain independent', () => {
  assert.equal(telegramCallbackConfig(env).token,'callback');
  assert(telegramUrgentConfig({...env,TELEGRAM_URGENT_BOT_TOKEN:''}).missing.includes('bot token'));
  assert(telegramCallbackConfig({...env,TELEGRAM_CALLBACK_BOT_TOKEN:''}).missing.includes('bot token'));
- assert(telegramCallbackConfig({...env,TELEGRAM_CALLBACK_CHAT_ID:'https://t.me/+invite'}).missing.includes('group chat ID'));
+ assert(telegramCallbackConfig({...env,TELEGRAM_CALLBACK_CHAT_ID:'https://t.me/+invite'}).missing.includes('chat ID'));
 });
 
 test('Telegram transport routes to the selected group without live network access', async () => {
