@@ -24,7 +24,7 @@ test('urgent queue rejects routine/demo/out-of-scope studies and uses its own id
  const writes: any[] = [];
  const db: any = { notificationOutbox: {
   upsert: async (args: any) => { writes.push(args); },
-  findFirst: async ({ where }: any) => writes.find(w => w.create.eventType === where.eventType && w.create.aggregateId === where.aggregateId) ?? null,
+  findFirst: async ({ where }: { where: { eventType: string; aggregateId: string } }) => writes.find(w => w.create.eventType === where.eventType && w.create.aggregateId === where.aggregateId) ?? null,
  } };
  await enqueueTelegramStudy(db,{...job, priority:'REGULAR'},'CT',config,undefined,TELEGRAM_URGENT_EVENT);
  await enqueueTelegramStudy(db,{...job, demoMode:true},'CT',config,undefined,TELEGRAM_URGENT_EVENT);
