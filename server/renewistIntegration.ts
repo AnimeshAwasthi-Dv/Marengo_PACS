@@ -22,6 +22,7 @@ import { recordOperationalFailure } from './operationalAlerts'
 import { renewistCallbackIdentity } from './renewistCallbackIdentity'
 import { LeaseBusyError, withLease } from './workLease'
 import { jobId as messageId, sendMessage } from './queue'
+import { studyObjectReference } from './lib/studyStorage'
 
 const uploadsPath = path.resolve(process.cwd(), 'uploads')
 const renewistReportPath = path.join(uploadsPath, 'renewist-reports')
@@ -113,6 +114,58 @@ renewistIntegrationRouter.get('/health', (_req, res) => {
 
 renewistIntegrationRouter.get('/version', (_req, res) => {
   res.json({ service: 'DecXpert Renewist Integration API', version: '1.0.0' })
+})
+
+const studyUidSchema = z.string().max(64).regex(/^\d+(?:\.\d+)+$/)
+
+renewistIntegrationRouter.get('/studies/s3-url', async (req, res) => {
+  res.set('Cache-Control', 'no-store')
+  const apiKey = process.env.RENEWIST_API_KEY
+  if (process.env.RENEWIST_API_ENABLED === 'false' || !apiKey) {
+    return sendError(res, 503, 'PROVIDER_NOT_CONFIGURED', 'Renewist study lookup is disabled', false)
+  }
+  const suppliedKey = req.get('x-api-key') ?? req.get('x-renewist-api-key') ?? ''
+  const digest = (value: string) => crypto.createHash('sha256').update(value).digest()
+  if (!crypto.timingSafeEqual(digest(apiKey), digest(suppliedKey))) {
+    return sendError(res, 401, 'INVALID_RENEWIST_API_KEY', 'Invalid Renewist API key', false)
+  }
+
+  const parsed = studyUidSchema.safeParse(req.query.studyUid)
+  if (!parsed.success) return sendError(res, 400, 'INVALID_STUDY_UID', 'Provide a valid DICOM Study Instance UID as studyUid', false)
+
+  const studyUid = parsed.data
+  try {
+    const provider = await prisma.teleradiologyProvider.findUnique({ where: { code: 'RENEWIST' }, select: { id: true } })
+    const mappings = provider ? await prisma.providerJobMapping.findMany({
+      where: { providerId: provider.id, studyInstanceUid: studyUid },
+      select: { processingJobId: true, metadata: true },
+      take: 2,
+    }) : []
+    if (mappings.length > 1) return sendError(res, 409, 'AMBIGUOUS_STUDY_UID', 'Multiple Renewist mappings match this Study Instance UID', false)
+
+    const mapping = mappings[0]
+    if (!mapping) return sendError(res, 404, 'STUDY_NOT_FOUND', 'Study is unavailable to Renewist', false)
+
+    const metadata = mapping.metadata
+    const mappedUrl = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata.studyS3Url : null
+    let s3Url = typeof mappedUrl === 'string' && /^(?:s3:\/\/[^/]+\/|https:\/\/[^/]+\/).+/i.test(mappedUrl) ? mappedUrl : null
+    if (!s3Url) {
+      const job = mapping.processingJobId ? await prisma.processingJob.findUnique({
+        where: { id: mapping.processingJobId },
+        select: { upstreamStatus: true, uploadPath: true, bridgeStudy: { select: { archivePath: true } } },
+      }) : null
+      const archive = studyObjectReference(metadata)
+        ?? studyObjectReference(job?.upstreamStatus, job?.bridgeStudy?.archivePath)
+        ?? studyObjectReference(null, job?.uploadPath)
+      if (archive) s3Url = `s3://${archive.bucket}/${archive.key}`
+    }
+    if (!s3Url) return sendError(res, 404, 'STUDY_ARCHIVE_NOT_FOUND', 'Study has no recorded S3 archive', false)
+
+    return res.json({ studyUid, s3Url })
+  } catch {
+    console.error('Renewist study S3 lookup failed.')
+    return sendError(res, 503, 'STUDY_LOOKUP_FAILED', 'Study lookup is temporarily unavailable', true)
+  }
 })
 
 renewistIntegrationRouter.get('/reports', (_req, res) => {

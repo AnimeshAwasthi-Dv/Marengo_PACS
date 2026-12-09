@@ -10,6 +10,7 @@ export type ProviderStudySubmission = {
   priority?: string | null
   aiReportHtml?: string | null
   studyZipPath?: string | null
+  studyS3Url?: string | null
   metadata?: Record<string, unknown>
 }
 

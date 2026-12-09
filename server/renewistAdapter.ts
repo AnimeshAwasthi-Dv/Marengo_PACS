@@ -31,6 +31,7 @@ export class RenewistAdapter implements TeleradiologyProviderAdapter {
     const requestId = crypto.randomUUID()
     const timestamp = String(Math.floor(Date.now() / 1000))
     const metadata = input.metadata ?? {}
+    const studyS3Url = firstString(input.studyS3Url, getStudyS3UrlFromMetadata(metadata))
     const dicomMetadata = metadata.dicomMetadata && typeof metadata.dicomMetadata === 'object' ? metadata.dicomMetadata as Record<string, unknown> : {}
     const hospitalSlug = 'marengo'
     const patientId = firstString(input.patientId, dicomMetadata.patientId, metadata.patientId, input.dectrocelJobId)
@@ -57,6 +58,9 @@ export class RenewistAdapter implements TeleradiologyProviderAdapter {
     form.append('clinical_history', clinicalHistory)
     form.append('study_date', formatRenewistStudyDate(metadata.studyDate ?? dicomMetadata.studyDate))
     form.append('urgent', String(firstString(input.priority, metadata.priority).toUpperCase() === 'URGENT'))
+    if (studyS3Url) {
+      form.append('s3_url', studyS3Url)
+    }
     form.append('study', fsSync.createReadStream(input.studyZipPath), { filename: path.basename(input.studyZipPath), contentType: 'application/zip' })
     const clinicalAttachmentZipPath = clinicalIndicationAttachments.length
       ? await zipClinicalIndicationAttachments(clinicalIndicationAttachments, input.studyZipPath, input.dectrocelJobId)
@@ -223,6 +227,21 @@ function formatRenewistStudyDate(value: unknown) {
   const parsed = raw ? new Date(raw) : new Date()
   if (Number.isFinite(parsed.getTime())) return parsed.toISOString().slice(0, 10)
   return new Date().toISOString().slice(0, 10)
+}
+
+function getStudyS3UrlFromMetadata(metadata: Record<string, unknown>) {
+  const storage = metadata.storage
+  if (storage && typeof storage === 'object' && !Array.isArray(storage)) {
+    const originalStudy = (storage as Record<string, unknown>).originalStudy
+    if (originalStudy && typeof originalStudy === 'object' && !Array.isArray(originalStudy)) {
+      const record = originalStudy as Record<string, unknown>
+      if (typeof record.url === 'string' && record.url.trim()) return record.url.trim()
+      if (typeof record.bucket === 'string' && record.bucket.trim() && typeof record.key === 'string' && record.key.trim()) {
+        return `s3://${record.bucket.trim()}/${record.key.trim()}`
+      }
+    }
+  }
+  return typeof metadata.studyS3Url === 'string' ? metadata.studyS3Url.trim() : ''
 }
 
 function firstString(...values: unknown[]) {
